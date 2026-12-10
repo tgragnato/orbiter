@@ -51,7 +51,7 @@ Computed by go-talib over the full EOD close/high/low/open arrays in a single ba
 | 1 | `FeatStochRSI` | go-talib `StochRsi(closes, 14, 14, 3, SMA)` | K line divided by 100 → `[0, 1]` |
 | 2 | `FeatRSIADX` | RSI × ADX | Interaction term: momentum × trend strength |
 | 3 | `FeatSMA10` | go-talib `Sma(closes, 10)` | `(close − SMA10) / SMA10` — price distance from 10-day average |
-| 4 | `FeatLowCandle` | featurizer `hammerSignals` | Hammer / inverted hammer: `+1`, `−1`, or `0` |
+| 4 | `FeatLowCandle` | featurizer `hammerSignal` | Hammer / inverted hammer: `+1`, `−1`, or `0` |
 | 5 | `FeatEngulfing` | featurizer `engulfingSignals` | Bullish/bearish engulfing: `+1`, `−1`, or `0` |
 | 6 | `FeatHarami` | featurizer `haramiSignals` | Bullish/bearish harami: `+1`, `−1`, or `0` |
 | 7 | `FeatHA` | featurizer `heikinAshiSignals` | `(haClose − haOpen) / haOpen` |

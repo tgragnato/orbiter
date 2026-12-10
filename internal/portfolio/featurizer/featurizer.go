@@ -474,14 +474,19 @@ func samplesFromCandles(symbol string, candles []data.Candle, bench *benchmark) 
 	highs := make([]float64, numCandles)
 	lows := make([]float64, numCandles)
 	closes := make([]float64, numCandles)
+	hammer := make([]float64, numCandles)
 
 	for barIdx, candle := range candles {
 		closePrice, factor := adjustedBar(candle)
 
-		opens[barIdx] = candle.Open * factor
-		highs[barIdx] = candle.High * factor
-		lows[barIdx] = candle.Low * factor
+		open := candle.Open * factor
+		high := candle.High * factor
+		low := candle.Low * factor
+		opens[barIdx] = open
+		highs[barIdx] = high
+		lows[barIdx] = low
 		closes[barIdx] = closePrice
+		hammer[barIdx] = hammerSignal(open, high, low, closePrice)
 	}
 
 	rsiSeries := talib.Rsi(closes, indicatorPeriod)
@@ -494,7 +499,6 @@ func samplesFromCandles(symbol string, candles []data.Candle, bench *benchmark) 
 	stochK, _ := talib.StochRsi(closes, indicatorPeriod, indicatorPeriod, stochSmooth, talib.SMA)
 	engulf := engulfingSignals(opens, closes)
 	harami := haramiSignals(opens, closes)
-	hammer := hammerSignals(opens, highs, lows, closes)
 	haSignals := heikinAshiSignals(opens, highs, lows, closes)
 
 	// Convert all candles to *ohlc.OHLC once for strategy consumption.
@@ -728,30 +732,24 @@ func bodyRatio(open, high, low, closePrice float64) float64 {
 	return (closePrice - open) / rangeHL
 }
 
-// hammerSignals returns +1 when bar i is a hammer (small body at top, lower
+// hammerSignal returns +1 when a bar is a hammer (small body at top, lower
 // shadow > 2x body, upper shadow < body), -1 for an inverted hammer, 0 otherwise.
-func hammerSignals(opens, highs, lows, closes []float64) []float64 {
-	n := len(closes)
+func hammerSignal(open, high, low, closePrice float64) float64 {
+	body := math.Abs(closePrice - open)
+	lowerShadow := math.Min(open, closePrice) - low
+	upperShadow := high - math.Max(open, closePrice)
 
-	out := make([]float64, n)
-
-	for barIdx := range n {
-		body := math.Abs(closes[barIdx] - opens[barIdx])
-		lowerShadow := math.Min(opens[barIdx], closes[barIdx]) - lows[barIdx]
-		upperShadow := highs[barIdx] - math.Max(opens[barIdx], closes[barIdx])
-
-		if body == 0 {
-			continue
-		}
-
-		if lowerShadow > 2*body && upperShadow < body {
-			out[barIdx] = 1
-		} else if upperShadow > 2*body && lowerShadow < body {
-			out[barIdx] = -1
-		}
+	if body == 0 {
+		return 0
 	}
 
-	return out
+	if lowerShadow > 2*body && upperShadow < body {
+		return 1
+	} else if upperShadow > 2*body && lowerShadow < body {
+		return -1
+	}
+
+	return 0
 }
 
 // engulfingSignals returns +1 for a bullish engulfing (bearish bar followed by

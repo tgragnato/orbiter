@@ -992,14 +992,23 @@ func TestEngulfingSignals(t *testing.T) {
 func TestHammerSignals(t *testing.T) {
 	t.Parallel()
 
-	// Hammer: small body at top (open~close), long lower shadow.
-	opens := []float64{105}
-	closes := []float64{106}
-	highs := []float64{106.5}
-	lows := []float64{100} // lower shadow = 5, body = 1 -> hammer
+	tests := []struct {
+		name                   string
+		open, high, low, close float64
+		want                   float64
+	}{
+		{"hammer", 105, 106.5, 100, 106, 1},
+		{"inverted hammer", 105, 111, 104.5, 106, -1},
+		{"zero body", 105, 106, 100, 105, 0},
+		{"no hammer", 105, 107, 104, 106, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	sig := hammerSignals(opens, highs, lows, closes)
-	if sig[0] != 1 {
-		t.Errorf("hammer signal = %f, want 1", sig[0])
+			if got := hammerSignal(tt.open, tt.high, tt.low, tt.close); got != tt.want {
+				t.Errorf("hammer signal = %f, want %f", got, tt.want)
+			}
+		})
 	}
 }
