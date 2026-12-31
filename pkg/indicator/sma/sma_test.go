@@ -24,8 +24,6 @@ package sma_test
 import (
 	"strings"
 	"testing"
-	"time"
-
 	"tgragnato.it/orbiter/pkg/indicator/sma"
 	"tgragnato.it/orbiter/pkg/ohlc"
 )
@@ -38,14 +36,11 @@ func TestSMA_Value(t *testing.T) {
 	total := 0
 	prices := 0
 
-	now := time.Now()
-
 	for idx := 1; idx < 22; idx++ {
-		bar := ohlc.New("test", now, time.Minute, false)
+		bar := &ohlc.OHLC{Open: float64(idx), High: float64(idx), Low: float64(idx), Close: float64(idx)}
 		total += idx
 		prices++
 
-		bar.NewPrice(float64(idx), bar.Start)
 		bar.ForceClose()
 		sma20.Insert(bar)
 
@@ -66,5 +61,25 @@ func TestSMA_Value(t *testing.T) {
 	if float64(total/prices) !=
 		sma20Value[sma.Value] {
 		t.Fatalf("expected %v, got %v", float64(total/prices), sma20Value[sma.Value])
+	}
+}
+
+func TestSMARejectsUnclosedCandle(t *testing.T) {
+	t.Parallel()
+
+	indicator := sma.New(1)
+	candle := &ohlc.OHLC{Close: 100}
+	indicator.Insert(candle)
+	if _, err := indicator.Value(); err == nil {
+		t.Fatal("unclosed candle was accepted")
+	}
+	candle.ForceClose()
+	indicator.Insert(candle)
+	result, err := indicator.Value()
+	if err != nil {
+		t.Fatalf("closed candle rejected: %v", err)
+	}
+	if result[sma.Value] != 100 {
+		t.Errorf("SMA = %v, want 100", result[sma.Value])
 	}
 }

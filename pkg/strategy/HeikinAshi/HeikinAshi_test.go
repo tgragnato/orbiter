@@ -23,14 +23,11 @@
 package heikinashi
 
 import (
-	"strings"
 	"testing"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateTestCandles creates valid OHLC candles with ForceClose() applied.
@@ -57,13 +54,8 @@ func generateTestCandles(count int, startPrice, step float64) []*ohlc.OHLC {
 			High:       high,
 			Low:        low,
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 			Instrument: "",
-			HighTime:   time.Time{},
-			LowTime:    time.Time{},
-			Duration:   0,
-			Gaps:       false,
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -78,99 +70,6 @@ func TestHeikinAshi_Name(t *testing.T) {
 	ha := New("test")
 	if strategy.NameHeikinAshi != ha.Name() {
 		t.Fatalf("expected %q, got %q", strategy.NameHeikinAshi, ha.Name())
-	}
-}
-
-func getHACandlesLong(amount int) []*ohlc.OHLC {
-	candles := make([]*ohlc.OHLC, 0, amount)
-
-	for range amount {
-		now := time.Now()
-		o := ohlc.New("test", now, time.Minute, false)
-		o.NewPrice(1, o.Start)
-		o.NewPrice(2, o.Start)
-		o.ForceClose()
-		candles = append(candles, o)
-	}
-
-	return candles
-}
-
-func getHACandlesShort(amount int) []*ohlc.OHLC {
-	candles := make([]*ohlc.OHLC, 0, amount)
-
-	for range amount {
-		now := time.Now()
-		o := ohlc.New("test", now, time.Minute, false)
-		o.NewPrice(2, o.Start)
-		o.NewPrice(1, o.Start)
-		o.ForceClose()
-		candles = append(candles, o)
-	}
-
-	return candles
-}
-
-func TestHeikinAshi_checkCandleAmount(t *testing.T) {
-	t.Parallel()
-
-	haStrat := New("test")
-
-	err := haStrat.checkCandleAmount(broker.BuyDirectionLong, 0)
-	if err == nil || !strings.Contains(err.Error(), "not enough closed candles to check") {
-		t.Fatalf("expected error containing not enough closed candles to check, got %v", err)
-	}
-
-	// All candles in the wrong direction
-	haStrat.closedHACandles = getHACandlesShort(6)
-
-	err = haStrat.checkCandleAmount(broker.BuyDirectionLong, 0)
-	if err == nil || !strings.Contains(err.Error(), "not enough candles in the right direction") {
-		t.Fatalf("expected error containing not enough candles in the right direction, got %v", err)
-	}
-
-	// All candles in the wrong direction with offset
-	haStrat.closedHACandles = getHACandlesShort(6)
-
-	err = haStrat.checkCandleAmount(broker.BuyDirectionLong, 2)
-	if err == nil || !strings.Contains(err.Error(), "not enough candles in the right direction") {
-		t.Fatalf("expected error containing not enough candles in the right direction, got %v", err)
-	}
-
-	// All candles in the right direction with offset
-	haStrat.closedHACandles = getHACandlesLong(4)
-	haStrat.closedHACandles = append(haStrat.closedHACandles, getHACandlesShort(2)...)
-
-	err = haStrat.checkCandleAmount(broker.BuyDirectionLong, 2)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestHeikinAshi_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	ha := New("test")
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := ha.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
-	}
-}
-
-func TestHeikinAshi_OnWarmUpCandle(t *testing.T) {
-	t.Parallel()
-
-	haStrat := New("test")
-	candles := generateTestCandles(5, 100.0, 1.0)
-
-	for _, c := range candles {
-		haStrat.OnWarmUpCandle(c)
-	}
-
-	if !haStrat.candlesReceived {
-		t.Errorf("expected candlesReceived to be true after warm-up")
 	}
 }
 

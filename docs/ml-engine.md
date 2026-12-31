@@ -17,8 +17,8 @@ feed.Updater (30 min)
 mlRunner (1h, or on Trigger())
   └─ featurizer.ExtractMLSamples
        ├─ 8 years of EOD candles per active holding (Yahoo, ~2016 bars)
-       ├─ batch indicators via go-talib          (features 0–12)
-       ├─ streaming strategy scores via ScoredStrategy  (features 13–22)
+       ├─ indicators and candlestick features    (features 0–12)
+       ├─ streaming strategy scores via strategy.Strategy  (features 13–22)
        ├─ incremental pkg/indicator/stoch + round (features 23–25)
        ├─ relative strength vs portfolio benchmark + medium-term momentum (features 26–29)
        ├─ primary trend regime: SMA50 / SMA200 distance + SMA50 slope (features 30–32)
@@ -39,31 +39,35 @@ mlRunner (1h, or on Trigger())
 
 Each `ml.Sample` carries a fixed 36-element `[featureCount]float64` array. All features are scale-invariant — raw prices are never fed to the model.
 
-The vector is split into six groups produced by different mechanisms inside `featurizer.samplesFromCandles`.
+The vector is split into six groups produced by different mechanisms inside `featurizer.samplesFromCandles`. Data loading for training and inference is in `internal/portfolio/featurizer/loader.go`; strategy-to-feature mappings and score divisors are registered in `internal/portfolio/featurizer/strategies.go`. Inference currently uses the last available labelled sample, whose feature vector is at least five bars behind the latest candle.
 
-### Group A — batch indicators (indices 0–12)
+### Group A — indicators and candlestick features (indices 0–12)
 
-Computed by go-talib over the full EOD close/high/low/open arrays in a single batch pass. Fast, stateless.
+The indicator and candlestick features use streaming strategies; return features use the EOD close series. The new feature strategies clamp scores to `[-1, +1]`.
 
 | Index | Constant | Source | Description |
 |-------|----------|--------|-------------|
-| 0 | `FeatRSI` | go-talib `Rsi(closes, 14)` | Divided by 100 → `[0, 1]` |
-| 1 | `FeatStochRSI` | go-talib `StochRsi(closes, 14, 14, 3, SMA)` | K line divided by 100 → `[0, 1]` |
-| 2 | `FeatRSIADX` | RSI × ADX | Interaction term: momentum × trend strength |
-| 3 | `FeatSMA10` | go-talib `Sma(closes, 10)` | `(close − SMA10) / SMA10` — price distance from 10-day average |
-| 4 | `FeatLowCandle` | featurizer `hammerSignal` | Hammer / inverted hammer: `+1`, `−1`, or `0` |
-| 5 | `FeatEngulfing` | featurizer `engulfingSignals` | Bullish/bearish engulfing: `+1`, `−1`, or `0` |
-| 6 | `FeatHarami` | featurizer `haramiSignals` | Bullish/bearish harami: `+1`, `−1`, or `0` |
-| 7 | `FeatHA` | featurizer `heikinAshiSignals` | `(haClose − haOpen) / haOpen` |
-| 8 | `FeatScalper` | featurizer `bodyRatio` | `(close − open) / (high − low)` — candle body directionality |
-| 9 | `FeatReturn1` | featurizer `logRet` | `log(close[i] / close[i−1])` |
-| 10 | `FeatReturn5` | featurizer `logRet` | `log(close[i] / close[i−5])` |
-| 11 | `FeatReturn20` | featurizer `logRet` | `log(close[i] / close[i−20])` |
-| 12 | `FeatZScore20` | featurizer `returnZScore` | z-score of the current 1-day log-return vs the prior 20 days |
+| 0 | `FeatRSI` | `strategy/rsilevel` | 14-period RSI divided by 100 → `[0, 1]` |
+| 1 | `FeatStochRSI` | `strategy/stochrsik` | StochRSI K line divided by 100 → `[0, 1]` |
+| 2 | `FeatRSIADX` | `strategy/rsiadxproduct` | Interaction term: momentum × trend strength |
+| 3 | `FeatSMA10` | `strategy/sma10distance` | `(close − SMA10) / SMA10`, clipped to `[-1, +1]` |
+| 4 | `FeatLowCandle` | `strategy/hammer` | Hammer / inverted hammer score: `+1`, `−1`, or `0`, divided by 100 in the feature vector |
+| 5 | `FeatEngulfing` | `strategy/engulfingpattern` | Bullish/bearish score `+1`, `−1`, or `0`, divided by 100 |
+| 6 | `FeatHarami` | `strategy/haramipattern` | Bullish/bearish score `+1`, `−1`, or `0`, divided by 100 |
+| 7 | `FeatHA` | `strategy/heikinashidirection` | `(haClose − haOpen) / haOpen`, clipped to `[-1, +1]` |
+| 8 | `FeatScalper` | `strategy/bodyratio` | `(close − open) / (high − low)`, clipped to `[-1, +1]` |
+| 9 | `FeatReturn1` | `timeseries.LogReturn` | `log(close[i] / close[i−1])` |
+| 10 | `FeatReturn5` | `timeseries.LogReturn` | `log(close[i] / close[i−5])` |
+| 11 | `FeatReturn20` | `timeseries.LogReturn` | `log(close[i] / close[i−20])` |
+| 12 | `FeatZScore20` | `timeseries.ReturnZScore` | z-score of the current 1-day log-return vs the 20 returns ending at the current bar |
+
+Clipping changes feature values that were previously outside `[-1, +1]`. Existing checkpoints were trained with the previous feature definition and should be retrained before relying on predictions for such inputs.
 
 ### Group B — streaming strategy conviction scores (indices 13–22)
 
-Produced by running each `strategy.ScoredStrategy` implementation **incrementally** over the same candle history, bar by bar. Each `Score()` returns a value in `[-1, +1]`. Because `OnWarmUpCandle` is called before `Score()` is read at every bar, there is no lookahead bias.
+Produced by running each `strategy.Strategy` implementation **incrementally** over the same candle history, bar by bar. New implementations should return values in `[-1, +1]`. Because `Update` is called before `Score()` is read at every bar, there is no lookahead bias.
+
+Some existing Group B implementations can exceed the documented score range; they are unchanged by the Group A feature-strategy conversion.
 
 | Index | Constant | Strategy | Score logic |
 |-------|----------|----------|-------------|
@@ -72,7 +76,7 @@ Produced by running each `strategy.ScoredStrategy` implementation **incrementall
 | 15 | `FeatScoreHarami` | `strategy/harami` | `+0.8` for bullish harami (long-only setup), else `0` |
 | 16 | `FeatScoreHA` | `strategy/HeikinAshi` | `±0.4/0.7` from two consecutive confirmed Heikin-Ashi candles |
 | 17 | `FeatScoreLowCand` | `strategy/lowcandle` | `±0.8` when close breaks the rolling 7-candle high/low range |
-| 18 | `FeatScoreRSI` | `strategy/rsi` | Continuous `[-1, +1]` from `pkg/indicator/rsi` (RSI 14, SMA 200) |
+| 18 | `FeatScoreRSI` | `strategy/rsi` | Continuous `[-1, +1]` from `pkg/indicator/rsi` (RSI 14) |
 | 19 | `FeatScoreRSIADX` | `strategy/rsiadx` | RSI conviction scaled by normalised ADX strength; `0` when ADX < 35 |
 | 20 | `FeatScoreScalper` | `strategy/scalper` | `±0.8` counter-trend fade when last candle direction diverges from all 9 prior |
 | 21 | `FeatScoreSMA10` | `strategy/sma10` | Proportional `[-1, +1]` from price position relative to SMA-10 and SMA-200 |
@@ -80,7 +84,7 @@ Produced by running each `strategy.ScoredStrategy` implementation **incrementall
 
 ### Group C — incremental pkg/indicator outputs (indices 23–25)
 
-Produced by `pkg/indicator/stoch` and `pkg/indicator/round`, fed one candle at a time via `Insert()`. All `pkg/indicator` implementations require `o.Closed() == true`; `candleToOHLC` calls `ForceClose()` on every EOD bar to satisfy this contract.
+Produced by `pkg/indicator/stoch` and `pkg/indicator/round`, fed one candle at a time via `Insert()`. Indicators that check `o.Closed()` require it to be true; `candleToOHLC` marks every provider EOD bar closed. This currently assumes bars are final and does not verify whether the market has closed.
 
 | Index | Constant | Source | Description |
 |-------|----------|--------|-------------|
@@ -96,10 +100,10 @@ Designed for satellite-asset selection in the TAA sleeve, where alpha derives pr
 |-------|----------|--------|-------------|
 | 26 | `FeatRelReturn20` | featurizer `relLogRet` | 20-day asset log-return minus 20-day benchmark log-return |
 | 27 | `FeatRelReturn60` | featurizer `relLogRet` | 60-day asset log-return minus 60-day benchmark log-return |
-| 28 | `FeatReturn60` | featurizer `logRet` | `log(close[i] / close[i−60])` — ~3-month momentum |
-| 29 | `FeatReturn120` | featurizer `logRet` | `log(close[i] / close[i−120])` — ~6-month momentum |
+| 28 | `FeatReturn60` | `timeseries.LogReturn` | `log(close[i] / close[i−60])` — ~3-month momentum |
+| 29 | `FeatReturn120` | `timeseries.LogReturn` | `log(close[i] / close[i−120])` — ~6-month momentum |
 
-**Benchmark construction**: the benchmark is the current portfolio itself — a cumulative log-return index built from the equal-weighted mean of the daily log-returns of all active holdings (`Quantity > 0`). Equal weighting avoids mixing quotation currencies (NAV weighting would require FX conversion unavailable at the featurizer layer). When no active holding can supply a return series (e.g. an empty portfolio), the benchmark falls back to `EXUS.MI`. When no series at all is available, `FeatRelReturn20/60` degrade to `0`, consistent with the other features' degrade-to-zero convention. Benchmark returns are aligned to asset bars by UTC calendar date, so `FeatRelReturn` compares the same calendar window on both series.
+**Benchmark construction**: the benchmark implementation is in `internal/portfolio/featurizer/benchmark.go`. It represents the current portfolio as a cumulative log-return index built from the equal-weighted mean of the daily log-returns of all active holdings (`Quantity > 0`). Equal weighting avoids mixing quotation currencies (NAV weighting would require FX conversion unavailable at the featurizer layer). When no active holding can supply a return series (e.g. an empty portfolio), the benchmark falls back to `EXUS.MI`. When no series at all is available, `FeatRelReturn20/60` degrade to `0`, consistent with the other features' degrade-to-zero convention. Benchmark returns are aligned to asset bars by UTC calendar date, so `FeatRelReturn` compares the same calendar window on both series.
 
 ### Group E — primary trend regime (indices 30–32)
 
@@ -109,9 +113,9 @@ Swing and TAA horizons need the trend to be contextualised beyond the 10-day ave
 |-------|----------|--------|-------------|
 | 30 | `FeatSMA50` | go-talib `Sma(closes, 50)` | `(close − SMA50) / SMA50` — distance from the intermediate trend |
 | 31 | `FeatSMA200` | go-talib `Sma(closes, 200)` | `(close − SMA200) / SMA200` — distance from the primary trend |
-| 32 | `FeatSMA50Slope` | featurizer `smaSlope` | `(SMA50[i] − SMA50[i−10]) / SMA50[i−10]` — 10-bar rate of change of the intermediate trend, a proxy for its acceleration |
+| 32 | `FeatSMA50Slope` | `timeseries.SMASlope` | `(SMA50[i] − SMA50[i−10]) / SMA50[i−10]` — 10-bar rate of change of the intermediate trend, a proxy for its acceleration |
 
-`smaSlope` degrades to `0` when the lag reaches before the series start or when the reference SMA value is still inside the go-talib warm-up region (leading zeros), consistent with the other features' degrade-to-zero convention. `warmupBars` is 200, so `SMA200` is already converged on the very first sample and no `FeatSMA200 = 0` placeholder — indistinguishable from "price exactly on the average" — ever enters the training set.
+`timeseries.SMASlope` degrades to `0` when the lag reaches before the series start or when the reference SMA value is still inside the go-talib warm-up region (leading zeros), consistent with the other features' degrade-to-zero convention. `warmupBars` is 200, so `SMA200` is already converged on the very first sample and no `FeatSMA200 = 0` placeholder — indistinguishable from "price exactly on the average" — ever enters the training set.
 
 ### Group F — volatility regime (indices 33–35)
 
@@ -121,22 +125,22 @@ In swing trading the widest moves originate in volatility contraction phases, so
 |-------|----------|--------|-------------|
 | 33 | `FeatNormATR14` | go-talib `Atr(highs, lows, closes, 14)` | `ATR(14) / close` — short-horizon volatility, comparable across assets and epochs |
 | 34 | `FeatNormATR50` | go-talib `Atr(highs, lows, closes, 50)` | `ATR(50) / close` — medium-horizon volatility baseline; the model reads compression from the 14/50 contrast |
-| 35 | `FeatVolRatio` | featurizer `volRatio` | `σ20 / σ60` over daily log-returns — values `< 1` mark a contraction, the regime that typically precedes an expansion move |
+| 35 | `FeatVolRatio` | `timeseries.VolatilityRatio` | `σ20 / σ60` over daily log-returns — values `< 1` mark a contraction, the regime that typically precedes an expansion move |
 
-`volRatio` uses the population standard deviation (`features.StdDev`) of the trailing 20 and 60 one-day log-returns, and degrades to `0` when either window reaches before the series start or when `σ60` is zero (a perfectly flat series). `warmupBars` is 200, so both windows and the `ATR(50)` Wilder average are fully converged on the very first sample.
+`timeseries.VolatilityRatio` uses the population standard deviation (`statistics.StdDev`) of the trailing 20 and 60 one-day log-returns, and degrades to `0` when either window reaches before the series start or when `σ60` is zero (a perfectly flat series). `warmupBars` is 200, so both windows and the `ATR(50)` Wilder average are fully converged on the very first sample.
 
 **Label**: `log(close[i+5] / close[i])` — 5-day forward log-return (regression target), per `forwardDays` in the featurizer.
 
 ### Warm-up and lookahead guarantee
 
 ```
-bar 0 … 199  → OnWarmUpCandle (all strategies)   — state accumulates, no score read
+bar 0 … 199  → Update (all strategies)           — state accumulates, no score read
                stochInd.Insert / roundInd.Insert  — indicator state accumulates
-bar 200 … n-2 → OnWarmUpCandle (updates state with bar i)
+bar 200 … n-6 → Update (updates state with bar i; n is the candle count)
                stochInd.Insert / roundInd.Insert
                Score(window[0..i])                — reads state, no future data
                stochInd.Value() / roundInd.Value()
-               go-talib series[i]                 — batch-computed, no future data
+               go-talib series[i]                 — remaining batch indicators, no future data
                Label = log(close[i+5] / close[i])   # 5-day forward log-return
 ```
 
@@ -152,16 +156,16 @@ Cost of the 200-bar warm-up: ~1811 samples per symbol from the 8-year fetch wind
 
 Yahoo supplies both a raw `Close` and a dividend/split-adjusted `AdjustedClose`, and the featurizer uses the adjusted one as its close series. On an eight-year distributing-ETF history the two can diverge by 10–15 % on the oldest bars, with the gap narrowing to zero on the most recent one.
 
-Any calculation that relates a bar's open/high/low to a *previous close* therefore has to see both sides on the same scale — otherwise it reads the adjustment gap as market range, and because the gap shrinks over time it also injects a spurious downward trend into features that are supposed to be stationary. This affects the true range behind `Atr` and `Adx`, the directional-movement ratio inside `Adx`, and the cross-bar candle patterns (`engulfingSignals`, `haramiSignals`).
+Any calculation that relates a bar's open/high/low to a *previous close* therefore has to see both sides on the same scale — otherwise it reads the adjustment gap as market range, and because the gap shrinks over time it also injects a spurious downward trend into features that are supposed to be stationary. This affects the true range behind `Atr` and `Adx`, the directional-movement ratio inside `Adx`, and the cross-bar engulfing and harami patterns.
 
-`adjustedBar` returns each bar's adjusted close together with its `AdjustedClose / Close` factor; the featurizer multiplies the raw open/high/low by that factor before populating the `opens` / `highs` / `lows` arrays, and `candleToOHLC` applies the same factor so the `pkg/indicator` and `strategy` layers consume the identical scale. Bars whose raw close is missing or non-positive fall back to a factor of `1`.
+In `internal/portfolio/featurizer/candle.go`, `adjustedBar` returns each bar's adjusted close together with its `AdjustedClose / Close` factor; the featurizer uses that factor for its `highs` / `lows` arrays, and `candleToOHLC` applies it to open/high/low so the `pkg/indicator` and `strategy` layers consume the identical scale. Bars whose raw close is missing or non-positive fall back to a factor of `1`.
 
 ### go-talib and pkg/indicator: complementary roles
 
-go-talib computes Group A features in a single batch call over the full EOD array — efficient and stateless.
+Group A indicator and candlestick scores are computed incrementally by the individual scoring strategies listed above. Their shared scoring and incremental RSI state live in `pkg/strategy`. The remaining batch indicators use go-talib over the full EOD array.
 
 `pkg/indicator` provides incremental implementations used in two ways:
-- **Via `strategy.ScoredStrategy`** (Group B): RSI, ADX, SMA, StochRSI power the 10 strategy implementations, each called via `OnWarmUpCandle`.
+- **Via `strategy.Strategy`** (Group B): RSI, ADX, SMA, StochRSI power the 10 strategy implementations, each updated via `Update`.
 - **Directly** (Group C): `pkg/indicator/stoch` and `pkg/indicator/round` are instantiated in the featurizer and fed via `Insert()`, bypassing the strategy layer entirely.
 
 The groups intentionally overlap in signal content (e.g. both Group A and Group B carry an RSI reading) — the random forest learns which representation is more predictive for each split.

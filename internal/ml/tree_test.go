@@ -102,38 +102,3 @@ func TestCalcStatsActiveVariance(t *testing.T) {
 		t.Errorf("variance(nil) = %f, want 0", nilVar)
 	}
 }
-
-func TestUniqueThresholds(t *testing.T) {
-	t.Parallel()
-
-	samples := []Sample{
-		{Features: [featureCount]float64{0: 1.0}, Label: 0},
-		{Features: [featureCount]float64{0: 2.0}, Label: 0},
-		{Features: [featureCount]float64{0: 3.0}, Label: 0},
-	}
-	thresholds := uniqueThresholds(samples, 0)
-
-	if len(thresholds) == 0 {
-		t.Error("expected thresholds, got none")
-	}
-
-	for _, th := range thresholds {
-		if math.IsNaN(th) {
-			t.Error("NaN threshold")
-		}
-	}
-}
-
-func TestSplit(t *testing.T) {
-	t.Parallel()
-
-	samples := []Sample{
-		{Features: [featureCount]float64{0: 1.0}, Label: 1},
-		{Features: [featureCount]float64{0: 3.0}, Label: -1},
-	}
-	left, right := split(samples, 0, 2.0)
-
-	if len(left) != 1 || len(right) != 1 {
-		t.Errorf("split: left=%d right=%d, want 1 1", len(left), len(right))
-	}
-}

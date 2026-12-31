@@ -19,60 +19,32 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package sma10 implements a trading strategy based on SMA-10 and SMA-200 crossover.
+// Package sma10 scores price relative to the SMA-10 and SMA-200.
 package sma10
 
 import (
-	"fmt"
-	"log/slog"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
-	"tgragnato.it/orbiter/pkg/helper"
 	"tgragnato.it/orbiter/pkg/indicator/sma"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
-// Long: Buy if candle closes below the last 7 candles and is above SMA 200
-// Short: Short if candle closes above the last 7 candles and is below SMA 200
-// Source: https://www.youtube.com/watch?v=_9Bmxylp63Y
-
-// SMA is the strategy based on SMA-10 and SMA-200 crossover.
+// SMA scores price relative to the SMA-10 and SMA-200.
 type SMA struct {
-	clog          *slog.Logger
-	instrument    string
-	sma           *sma.SMA
-	sma10         *sma.SMA
-	ohlcPeriod    time.Duration
-	openPositions []broker.Position
-	openOrders    []broker.Order
+	sma        *sma.SMA
+	sma10      *sma.SMA
+	ohlcPeriod time.Duration
 }
 
 const (
-	targetInPercent      = 2.0
-	stopLossInPercent    = 0.5
-	smaCandles           = 200
-	sma10Candles         = 10
-	orderSize            = 1.00
-	strategyLongEnabled  = true
-	strategyShortEnabled = true
+	smaCandles   = 200
+	sma10Candles = 10
 )
 
-// New creates a new SMA strategy instance.
-func New(instrument string, candleDuration time.Duration) *SMA {
-	clog := slog.With("INSTRUMENT", instrument, "CANDLE", candleDuration)
-
-	return &SMA{
-		clog:          clog,
-		instrument:    instrument,
-		sma:           sma.New(smaCandles),
-		sma10:         sma.New(sma10Candles),
-		ohlcPeriod:    candleDuration,
-		openPositions: nil,
-		openOrders:    nil,
-	}
+// New creates an SMA scorer.
+func New(_ string, candleDuration time.Duration) *SMA {
+	return &SMA{sma: sma.New(smaCandles), sma10: sma.New(sma10Candles), ohlcPeriod: candleDuration}
 }
 
 // GetCandleDuration returns the candle duration for this strategy.
@@ -90,50 +62,8 @@ func (d *SMA) Name() string {
 	return strategy.NameSMA10
 }
 
-// OnCandle processes a new closed candle and returns orders to open/close.
-func (d *SMA) OnCandle(closedCandles []*ohlc.OHLC) (
-	[]broker.Order, []broker.Order, []broker.Position,
-) {
-	closedCandle := closedCandles[len(closedCandles)-1]
-	defer d.feedIndicator(closedCandle)
-
-	var toOpen []broker.Order
-
-	var toClosePositions []broker.Position
-
-	if strategyLongEnabled {
-		toOpenLong, toCloseLong := d.strategyLong(closedCandles)
-		toOpen = append(toOpen, toOpenLong...)
-		toClosePositions = append(toClosePositions, toCloseLong...)
-	}
-
-	if strategyShortEnabled {
-		toOpenShort, toCloseShort := d.strategyShort(closedCandles)
-		toOpen = append(toOpen, toOpenShort...)
-		toClosePositions = append(toClosePositions, toCloseShort...)
-	}
-
-	return toOpen, nil, toClosePositions
-}
-
-// OnOrder updates the list of open orders.
-func (d *SMA) OnOrder(openOrders []broker.Order) {
-	d.openOrders = openOrders
-}
-
-// OnPosition updates the list of open positions.
-func (d *SMA) OnPosition(openPositions, _ []broker.Position) {
-	d.openPositions = openPositions
-}
-
-// OnTick processes a tick event; this strategy does not act on ticks.
-//
-func (d *SMA) OnTick(_ tick.Tick) ([]broker.Order, []broker.Order, []broker.Position) {
-	return nil, nil, nil
-}
-
-// OnWarmUpCandle processes a warm-up candle to seed the indicators.
-func (d *SMA) OnWarmUpCandle(closedCandle *ohlc.OHLC) {
+// Update feeds a candle to the indicators.
+func (d *SMA) Update(closedCandle *ohlc.OHLC) {
 	d.feedIndicator(closedCandle)
 }
 
@@ -198,136 +128,7 @@ func (d *SMA) Score(closedCandles []*ohlc.OHLC) float64 {
 	return 0
 }
 
-// String returns a human-readable description of the strategy.
-func (d *SMA) String() string {
-	return fmt.Sprintf("%s: Long=%t, Short=%t Target=%.2f%% StopLoss=%.2f%% SMA%d", d.Name(),
-		strategyLongEnabled, strategyShortEnabled, targetInPercent, stopLossInPercent, smaCandles)
-}
-
 func (d *SMA) feedIndicator(closedCandle *ohlc.OHLC) {
 	d.sma.Insert(closedCandle)
 	d.sma10.Insert(closedCandle)
-}
-
-func (d *SMA) prepareOrder(closedCandle *ohlc.OHLC, direction broker.BuyDirection, size float64) broker.Order {
-	var (
-		targetPrice   = helper.CalcTargetPriceByPercentage(closedCandle.Close, targetInPercent, direction)
-		stopLossPrice = helper.CalcStopLossPriceByPercentage(closedCandle.Close, stopLossInPercent, direction)
-	)
-
-	d.clog.Debug("Prepare new order",
-		"Direction", direction.String(),
-		"Time", closedCandle.End,
-		"Close", closedCandle.Close,
-		"Target", targetInPercent,
-		"StopLoss", stopLossPrice,
-	)
-
-	return broker.NewMarketOrder(direction, size, d.instrument, targetPrice, stopLossPrice)
-}
-
-//nolint:dupl // strategyLong and strategyShort are intentionally symmetric
-func (d *SMA) strategyLong(closedCandles []*ohlc.OHLC) ([]broker.Order, []broker.Position) {
-	closedCandle := closedCandles[len(closedCandles)-1]
-
-	closePrice := closedCandle.Close
-
-	smaValue, err := d.sma.Value()
-	if err != nil {
-		slog.Warn("No SMA", "error", err)
-
-		return nil, nil
-	}
-
-	sma200Price := smaValue[sma.Value]
-
-	sma10Val, err := d.sma10.Value()
-	if err != nil {
-		return nil, nil
-	}
-
-	sma10Price := sma10Val[sma.Value]
-
-	for idx := range d.openPositions {
-		if d.openPositions[idx].BuyDirection != broker.BuyDirectionLong {
-			continue
-		}
-
-		if closedCandle.Close > sma10Price {
-			return nil, d.openPositions
-		}
-	}
-
-	if len(d.openPositions) > 0 {
-		return nil, nil
-	}
-
-	if closePrice < sma200Price {
-		d.clog.Debug("close is below SMA200", "close", closePrice, "sma200", sma200Price)
-
-		return nil, nil
-	}
-
-	if closePrice < sma10Price {
-		toOpenNew := d.prepareOrder(closedCandle, broker.BuyDirectionLong, orderSize)
-
-		return []broker.Order{toOpenNew}, []broker.Position{}
-	}
-
-	d.clog.Debug("long: closePrice >= SMA10", "close", closePrice, "sma10", sma10Price)
-
-	return nil, nil
-}
-
-//nolint:dupl // strategyLong and strategyShort are intentionally symmetric
-func (d *SMA) strategyShort(closedCandles []*ohlc.OHLC) ([]broker.Order, []broker.Position) {
-	closedCandle := closedCandles[len(closedCandles)-1]
-
-	closePrice := closedCandle.Close
-
-	smaValue, err := d.sma.Value()
-	if err != nil {
-		slog.Warn("No SMA", "error", err)
-
-		return nil, nil
-	}
-
-	sma200Price := smaValue[sma.Value]
-
-	sma10Val, err := d.sma10.Value()
-	if err != nil {
-		return nil, nil
-	}
-
-	sma10Price := sma10Val[sma.Value]
-
-	for idx := range d.openPositions {
-		if d.openPositions[idx].BuyDirection != broker.BuyDirectionShort {
-			continue
-		}
-
-		if closedCandle.Close < sma10Price {
-			return nil, d.openPositions
-		}
-	}
-
-	if len(d.openPositions) > 0 {
-		return nil, nil
-	}
-
-	if closePrice > sma200Price {
-		d.clog.Debug("close is above SMA200", "close", closePrice, "sma200", sma200Price)
-
-		return nil, nil
-	}
-
-	if closePrice > sma10Price {
-		toOpenNew := d.prepareOrder(closedCandle, broker.BuyDirectionShort, orderSize)
-
-		return []broker.Order{toOpenNew}, []broker.Position{}
-	}
-
-	d.clog.Debug("short: closePrice <= SMA10", "close", closePrice, "sma10", sma10Price)
-
-	return nil, nil
 }

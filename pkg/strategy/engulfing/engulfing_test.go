@@ -28,7 +28,6 @@ import (
 
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateTestCandles creates valid OHLC candles with ForceClose() applied.
@@ -54,14 +53,9 @@ func generateTestCandles(count int, startPrice, step float64) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       open,
 			High:       high,
-			HighTime:   time.Time{},
 			Low:        low,
-			LowTime:    time.Time{},
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -76,39 +70,6 @@ func TestEngulfing_Name(t *testing.T) {
 	eng := New("test", time.Minute*60)
 	if strategy.NameEngulfing != eng.Name() {
 		t.Fatalf("expected %q, got %q", strategy.NameEngulfing, eng.Name())
-	}
-}
-
-func TestEngulfing_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	eng := New("test", time.Minute*60)
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := eng.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
-	}
-}
-
-func TestEngulfing_OnWarmUpCandle(t *testing.T) {
-	t.Parallel()
-
-	eng := New("test", time.Minute*60)
-	// SMA indicator requires 200 candles to produce a value
-	candles := generateTestCandles(200, 100.0, 0.5)
-
-	for _, c := range candles {
-		eng.OnWarmUpCandle(c)
-	}
-
-	smaVal, err := eng.sma.Value()
-	if err != nil {
-		t.Fatalf("expected SMA indicator to be initialized, got error: %v", err)
-	}
-
-	if len(smaVal) == 0 {
-		t.Errorf("expected non-empty SMA value map")
 	}
 }
 
@@ -128,7 +89,6 @@ func TestEngulfing_Score(t *testing.T) {
 		}
 	})
 
-	//nolint:dupl // subtests share similar structure but test distinct scenarios
 	t.Run("Zero Previous Body", func(t *testing.T) {
 		t.Parallel()
 
@@ -138,14 +98,9 @@ func TestEngulfing_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        99.0,
-			LowTime:    time.Time{},
 			Close:      100.0, // Zero body (Doji)
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		prev.ForceClose()
 
@@ -153,14 +108,9 @@ func TestEngulfing_Score(t *testing.T) {
 			Instrument: "",
 			Open:       101.0,
 			High:       102.0,
-			HighTime:   time.Time{},
 			Low:        98.0,
-			LowTime:    time.Time{},
 			Close:      99.0,
-			Start:      time.Now().Add(time.Hour),
-			End:        time.Now().Add(time.Hour * 2),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now().Add(time.Hour),
 		}
 		current.ForceClose()
 
@@ -170,7 +120,6 @@ func TestEngulfing_Score(t *testing.T) {
 		}
 	})
 
-	//nolint:dupl // subtests share similar structure but test distinct scenarios
 	t.Run("Bearish Engulfing (Positive Score)", func(t *testing.T) {
 		t.Parallel()
 
@@ -181,14 +130,9 @@ func TestEngulfing_Score(t *testing.T) {
 			Instrument: "",
 			Open:       90.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        89.0,
-			LowTime:    time.Time{},
 			Close:      100.0,
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		prev.ForceClose()
 
@@ -197,14 +141,9 @@ func TestEngulfing_Score(t *testing.T) {
 			Instrument: "",
 			Open:       101.0,
 			High:       102.0,
-			HighTime:   time.Time{},
 			Low:        88.0,
-			LowTime:    time.Time{},
 			Close:      89.0,
-			Start:      time.Now().Add(time.Hour),
-			End:        time.Now().Add(time.Hour * 2),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now().Add(time.Hour),
 		}
 		curr.ForceClose()
 
@@ -214,7 +153,6 @@ func TestEngulfing_Score(t *testing.T) {
 		}
 	})
 
-	//nolint:dupl // subtests share similar structure but test distinct scenarios
 	t.Run("Bullish Engulfing (Negative Score)", func(t *testing.T) {
 		t.Parallel()
 
@@ -225,14 +163,9 @@ func TestEngulfing_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        89.0,
-			LowTime:    time.Time{},
 			Close:      90.0,
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		prev.ForceClose()
 
@@ -241,14 +174,9 @@ func TestEngulfing_Score(t *testing.T) {
 			Instrument: "",
 			Open:       91.0,
 			High:       99.0,
-			HighTime:   time.Time{},
 			Low:        90.0,
-			LowTime:    time.Time{},
 			Close:      98.0,
-			Start:      time.Now().Add(time.Hour),
-			End:        time.Now().Add(time.Hour * 2),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now().Add(time.Hour),
 		}
 		curr.ForceClose()
 

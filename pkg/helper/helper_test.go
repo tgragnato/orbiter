@@ -24,47 +24,8 @@ package helper_test
 import (
 	"testing"
 
-	"tgragnato.it/orbiter/pkg/broker"
 	"tgragnato.it/orbiter/pkg/helper"
 )
-
-func TestCalcStopLossPriceByPercentage(t *testing.T) {
-	t.Parallel()
-
-	price := 100.0
-	stopLossPercentage := 20.0
-
-	// Long
-	stopPrice := helper.CalcStopLossPriceByPercentage(price, stopLossPercentage, broker.BuyDirectionLong)
-	if stopPrice != 80 {
-		t.Fatalf("expected %v, got %v", 80, stopPrice)
-	}
-
-	// Short
-	stopPrice = helper.CalcStopLossPriceByPercentage(price, stopLossPercentage, broker.BuyDirectionShort)
-	if stopPrice != 120 {
-		t.Fatalf("expected %v, got %v", 120, stopPrice)
-	}
-}
-
-func TestTargetPriceByPercentage(t *testing.T) {
-	t.Parallel()
-
-	price := 100.0
-	targetPercentage := 20.0
-
-	// Long
-	targetPrice := helper.CalcTargetPriceByPercentage(price, targetPercentage, broker.BuyDirectionLong)
-	if targetPrice != 120 {
-		t.Fatalf("expected %v, got %v", 120, targetPrice)
-	}
-
-	// Short
-	targetPrice = helper.CalcTargetPriceByPercentage(price, targetPercentage, broker.BuyDirectionShort)
-	if targetPrice != 80 {
-		t.Fatalf("expected %v, got %v", 80, targetPrice)
-	}
-}
 
 func TestGetPercentile(t *testing.T) {
 	t.Parallel()

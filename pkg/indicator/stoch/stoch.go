@@ -26,6 +26,7 @@ import (
 	"fmt"
 
 	"github.com/markcheno/go-talib"
+
 	"tgragnato.it/orbiter/pkg/circularbuffer"
 	"tgragnato.it/orbiter/pkg/ohlc"
 )
@@ -93,8 +94,13 @@ func (v *Stoch) Value() (map[string]float64, error) {
 	}
 
 	if len(stochD) > 0 {
-		result[ValueD] = stochK[len(stochD)-1]
+		result[ValueD] = stochD[len(stochD)-1]
 	}
 
 	return result, nil
+}
+
+// ValueResultKeys returns the map keys produced by Value.
+func (v *Stoch) ValueResultKeys() []string {
+	return []string{ValueK, ValueD}
 }

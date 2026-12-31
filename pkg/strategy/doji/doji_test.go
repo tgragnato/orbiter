@@ -26,10 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 func TestDoji_Name(t *testing.T) {
@@ -41,72 +39,32 @@ func TestDoji_Name(t *testing.T) {
 	}
 }
 
-func TestDoji_OnWarmUpCandle(t *testing.T) {
+func TestDojiMetadataThroughInterface(t *testing.T) {
+	t.Parallel()
+
+	var s strategy.Strategy = New("TEST")
+	if got := s.Name(); got != strategy.NameDOJI {
+		t.Errorf("Name() = %q, want %q", got, strategy.NameDOJI)
+	}
+	if got := s.GetCandleDuration(); got != time.Hour {
+		t.Errorf("GetCandleDuration() = %v, want %v", got, time.Hour)
+	}
+	if got := s.GetWarmUpCandleAmount(); got != 1 {
+		t.Errorf("GetWarmUpCandleAmount() = %d, want 1", got)
+	}
+}
+
+func TestDoji_Update(t *testing.T) {
 	t.Parallel()
 
 	dojiStrat := New("test")
-	candle := ohlc.New("test", time.Now(), time.Minute*60, false)
-	candle.NewPrice(100, candle.Start)
+	candle := &ohlc.OHLC{Open: 100, High: 100, Low: 100, Close: 100}
 	candle.ForceClose()
 
-	dojiStrat.OnWarmUpCandle(candle)
+	dojiStrat.Update(candle)
 
 	if dojiStrat.previousCandle != candle {
-		t.Errorf("expected previousCandle to be updated by OnWarmUpCandle")
-	}
-}
-
-func TestDoji_OnTick_Long(t *testing.T) {
-	t.Parallel()
-
-	dojiStrat := New("test")
-	// Mock a DOJI candle.
-	prevCandle := ohlc.New("test", time.Now(), time.Minute*60, false)
-	prevCandle.NewPrice(100, prevCandle.Start)
-	prevCandle.NewPrice(100.01, prevCandle.Start)
-	prevCandle.ForceClose()
-	// High: 100.01, Low: 100
-
-	dojiStrat.OnCandle([]*ohlc.OHLC{prevCandle})
-
-	// Tick breaks high by > 2 pips (0.0002).
-	// 100.01 + 0.0002 = 100.0102
-	currentTick := tick.New("test", time.Now(), 100.0103, 100.0103)
-
-	toOpen, _, _ := dojiStrat.OnTick(currentTick)
-	if len(toOpen) != 1 {
-		t.Fatalf("expected 1 order, got %d", len(toOpen))
-	}
-
-	if toOpen[0].Direction != broker.BuyDirectionLong {
-		t.Fatalf("expected BuyDirectionLong, got %v", toOpen[0].Direction)
-	}
-}
-
-func TestDoji_OnTick_Short(t *testing.T) {
-	t.Parallel()
-
-	dojiStrat := New("test")
-	// Mock a DOJI candle.
-	prevCandle := ohlc.New("test", time.Now(), time.Minute*60, false)
-	prevCandle.NewPrice(100, prevCandle.Start)
-	prevCandle.NewPrice(100.01, prevCandle.Start)
-	prevCandle.ForceClose()
-	// High: 100.01, Low: 100
-
-	dojiStrat.OnCandle([]*ohlc.OHLC{prevCandle})
-
-	// Tick breaks low by > 2 pips (0.0002).
-	// 100 - 0.0002 = 99.9998
-	currentTick := tick.New("test", time.Now(), 99.9997, 99.9997)
-
-	toOpen, _, _ := dojiStrat.OnTick(currentTick)
-	if len(toOpen) != 1 {
-		t.Fatalf("expected 1 order, got %d", len(toOpen))
-	}
-
-	if toOpen[0].Direction != broker.BuyDirectionShort {
-		t.Fatalf("expected BuyDirectionShort, got %v", toOpen[0].Direction)
+		t.Errorf("expected previousCandle to be updated by Update")
 	}
 }
 
@@ -129,12 +87,10 @@ func TestDoji_Score(t *testing.T) {
 		t.Parallel()
 
 		dojiStrat := New("test")
-		candle := ohlc.New("test", time.Now(), time.Minute*60, false)
-		candle.NewPrice(100, candle.Start)
-		candle.NewPrice(100.01, candle.Start)
+		candle := &ohlc.OHLC{Open: 100, High: 100.01, Low: 100, Close: 100.01}
 		candle.ForceClose()
 
-		dojiStrat.OnWarmUpCandle(candle)
+		dojiStrat.Update(candle)
 
 		got := dojiStrat.Score(nil)
 		if got != 0.0 {
@@ -146,12 +102,10 @@ func TestDoji_Score(t *testing.T) {
 		t.Parallel()
 
 		dojiStrat := New("test")
-		candle := ohlc.New("test", time.Now(), time.Minute*60, false)
-		candle.NewPrice(100, candle.Start)
-		candle.NewPrice(105, candle.Start) // 5% performance, not DOJI
+		candle := &ohlc.OHLC{Open: 100, High: 105, Low: 100, Close: 105}
 		candle.ForceClose()
 
-		dojiStrat.OnWarmUpCandle(candle)
+		dojiStrat.Update(candle)
 
 		got := dojiStrat.Score(nil)
 		if got != 0.0 {
@@ -167,18 +121,13 @@ func TestDoji_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       102.0,
-			HighTime:   time.Time{},
 			Low:        99.0,
-			LowTime:    time.Time{},
 			Close:      103.0, // Close > High
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		candle.ForceClose()
 
-		dojiStrat.OnWarmUpCandle(candle)
+		dojiStrat.Update(candle)
 
 		got := dojiStrat.Score(nil)
 		if got <= 0.0 {
@@ -194,18 +143,13 @@ func TestDoji_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        98.0,
-			LowTime:    time.Time{},
 			Close:      97.0, // Close < Low
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		candle.ForceClose()
 
-		dojiStrat.OnWarmUpCandle(candle)
+		dojiStrat.Update(candle)
 
 		got := dojiStrat.Score(nil)
 		if got >= 0.0 {

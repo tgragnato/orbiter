@@ -23,8 +23,6 @@ package round_test
 
 import (
 	"testing"
-	"time"
-
 	"tgragnato.it/orbiter/pkg/indicator/round"
 	"tgragnato.it/orbiter/pkg/ohlc"
 )
@@ -33,7 +31,6 @@ import (
 func TestRoundnum_Value(t *testing.T) {
 	t.Parallel()
 
-	now := time.Now()
 	roundNum := round.New()
 
 	testCases := []struct {
@@ -81,8 +78,7 @@ func TestRoundnum_Value(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		candle := ohlc.New("test", now, time.Minute, false)
-		candle.NewPrice(testCase.price, candle.Start)
+		candle := &ohlc.OHLC{Open: testCase.price, High: testCase.price, Low: testCase.price, Close: testCase.price}
 		candle.ForceClose()
 		roundNum.Insert(candle)
 

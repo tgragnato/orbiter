@@ -28,7 +28,6 @@ import (
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
 	"tgragnato.it/orbiter/pkg/strategy/scalper"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateCandles creates a series of OHLC candles.
@@ -52,14 +51,9 @@ func generateCandles(direction string, count int) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       openPrice,
 			High:       openPrice + 1.0,
-			HighTime:   time.Time{},
 			Low:        openPrice - 1.0,
-			LowTime:    time.Time{},
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(candleIdx) * time.Minute),
-			End:        start.Add(time.Duration(candleIdx+1) * time.Minute),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(candleIdx) * time.Minute),
 		}
 	}
 
@@ -72,18 +66,6 @@ func TestScalper_Name(t *testing.T) {
 	scalperInst := scalper.New("test")
 	if strategy.NameScalper != scalperInst.Name() {
 		t.Fatalf("expected %q, got %q", strategy.NameScalper, scalperInst.Name())
-	}
-}
-
-func TestScalper_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	scalperInst := scalper.New("test")
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := scalperInst.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
 	}
 }
 

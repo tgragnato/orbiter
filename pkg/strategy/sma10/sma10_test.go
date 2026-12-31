@@ -28,7 +28,6 @@ import (
 
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 
 	"tgragnato.it/orbiter/pkg/strategy/sma10"
 )
@@ -41,18 +40,6 @@ func TestSMA10_Name(t *testing.T) {
 	s := sma10.New("test", time.Minute*60)
 	if strategy.NameSMA10 != s.Name() {
 		t.Fatalf("expected %q, got %q", strategy.NameSMA10, s.Name())
-	}
-}
-
-func TestSMA10_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	s := sma10.New("test", time.Minute*60)
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := s.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
 	}
 }
 
@@ -108,7 +95,7 @@ func TestSMA_Score(t *testing.T) {
 
 			d := sma10.New(testCase.instrument, testCase.candleDuration)
 			for _, candle := range testCase.closedCandles {
-				d.OnWarmUpCandle(candle)
+				d.Update(candle)
 			}
 
 			got := d.Score(testCase.closedCandles)
@@ -163,7 +150,7 @@ func generateCandles(trend string, count int) []*ohlc.OHLC {
 			currentPrice = closePrice
 		}
 
-		candle := ohlc.New(testInstrument, now.Add(time.Duration(idx)*testCandleDuration), testCandleDuration, false)
+		candle := ohlc.New(testInstrument, now.Add(time.Duration(idx)*testCandleDuration))
 		candle.Open = openPrice
 		candle.High = highPrice
 		candle.Low = lowPrice
@@ -179,7 +166,7 @@ func generateCandles(trend string, count int) []*ohlc.OHLC {
 		multiple = 0.90
 	}
 
-	lastCandle := ohlc.New("test", now.Add(time.Duration(len(candles)-1)*testCandleDuration), testCandleDuration, false)
+	lastCandle := ohlc.New("test", now.Add(time.Duration(len(candles)-1)*testCandleDuration))
 	lastCandle.Open = candles[len(candles)-2].Open * multiple
 	lastCandle.High = candles[len(candles)-2].High * multiple
 	lastCandle.Low = candles[len(candles)-2].Low * multiple

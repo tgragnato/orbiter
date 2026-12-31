@@ -19,60 +19,32 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package engulfing implements the engulfing candlestick pattern strategy.
+// Package engulfing scores engulfing candlestick patterns.
 package engulfing
 
 import (
-	"fmt"
-	"log/slog"
 	"math"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
-	"tgragnato.it/orbiter/pkg/helper"
-	"tgragnato.it/orbiter/pkg/indicator/sma"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
-// Long: Buy if candle closes below the last 7 candles and is above SMA 200.
-// Short: Short if candle closes above the last 7 candles and is below SMA 200.
-// Source: https://www.youtube.com/watch?v=_9Bmxylp63Y
-
-// Engulfing implements the engulfing candlestick pattern strategy.
-type Engulfing struct {
-	clog          *slog.Logger
-	instrument    string
-	sma           *sma.SMA
-	ohlcPeriod    time.Duration
-	openPositions []broker.Position
-	openOrders    []broker.Order
-}
+// Engulfing scores an engulfing pattern from a candle window.
+type Engulfing struct{ ohlcPeriod time.Duration }
 
 const (
-	targetInPercent      = 10.0
-	stopLossInPercent    = 10.0
-	smaCandles           = 200
-	strategyLongEnabled  = true
-	strategyShortEnabled = true
-	minCandlesRequired   = 2
-	fullPositionSize     = 1.00
+	smaCandles         = 200
+	minCandlesRequired = 2
 )
 
-// New creates a new Engulfing strategy instance.
-func New(instrument string, candleDuration time.Duration) *Engulfing {
-	clog := slog.With("INSTRUMENT", instrument, "CANDLE", candleDuration)
-
-	return &Engulfing{
-		clog:          clog,
-		instrument:    instrument,
-		sma:           sma.New(smaCandles),
-		ohlcPeriod:    candleDuration,
-		openPositions: []broker.Position{},
-		openOrders:    []broker.Order{},
-	}
+// New creates an engulfing scorer.
+func New(_ string, candleDuration time.Duration) *Engulfing {
+	return &Engulfing{ohlcPeriod: candleDuration}
 }
+
+// Update leaves state unchanged because scoring uses the supplied window.
+func (d *Engulfing) Update(_ *ohlc.OHLC) {}
 
 // GetCandleDuration returns the candle duration for this strategy.
 func (d *Engulfing) GetCandleDuration() time.Duration {
@@ -87,53 +59,6 @@ func (d *Engulfing) GetWarmUpCandleAmount() uint {
 // Name returns the strategy name.
 func (d *Engulfing) Name() string {
 	return strategy.NameEngulfing
-}
-
-// OnCandle processes a closed candle and returns orders and positions to manage.
-//
-func (d *Engulfing) OnCandle(
-	closedCandles []*ohlc.OHLC,
-) ([]broker.Order, []broker.Order, []broker.Position) {
-	closedCandle := closedCandles[len(closedCandles)-1]
-	defer d.feedIndicator(closedCandle)
-
-	toOpen := make([]broker.Order, 0)
-	toClosePositions := make([]broker.Position, 0)
-
-	if strategyLongEnabled {
-		toOpenLong, toCloseLong := d.strategyLong(closedCandles)
-		toOpen = append(toOpen, toOpenLong...)
-		toClosePositions = append(toClosePositions, toCloseLong...)
-	}
-
-	if strategyShortEnabled {
-		toOpenShort, toCloseShort := d.strategyShort(closedCandles)
-		toOpen = append(toOpen, toOpenShort...)
-		toClosePositions = append(toClosePositions, toCloseShort...)
-	}
-
-	return toOpen, nil, toClosePositions
-}
-
-// OnOrder updates the list of open orders.
-func (d *Engulfing) OnOrder(openOrders []broker.Order) {
-	d.openOrders = openOrders
-}
-
-// OnPosition updates the list of open positions.
-func (d *Engulfing) OnPosition(openPositions, _ []broker.Position) {
-	d.openPositions = openPositions
-}
-
-// OnTick processes a tick — the engulfing strategy does not act on ticks.
-//
-func (d *Engulfing) OnTick(_ tick.Tick) ([]broker.Order, []broker.Order, []broker.Position) {
-	return nil, nil, nil
-}
-
-// OnWarmUpCandle processes a warm-up candle for indicator initialization.
-func (d *Engulfing) OnWarmUpCandle(closedCandle *ohlc.OHLC) {
-	d.feedIndicator(closedCandle)
 }
 
 // Score returns a continuous conviction in [-1.0, +1.0] based on the strength of the engulfing pattern.
@@ -193,16 +118,6 @@ func (d *Engulfing) Score(closedCandles []*ohlc.OHLC) float64 {
 	}
 
 	return 0
-}
-
-// String returns a human-readable description of the strategy.
-func (d *Engulfing) String() string {
-	return fmt.Sprintf("%s: Long=%t, Short=%t Target=%.2f%% StopLoss=%.2f%% SMA%d", d.Name(),
-		strategyLongEnabled, strategyShortEnabled, targetInPercent, stopLossInPercent, smaCandles)
-}
-
-func (d *Engulfing) feedIndicator(closedCandle *ohlc.OHLC) {
-	d.sma.Insert(closedCandle)
 }
 
 // Rules:
@@ -275,121 +190,4 @@ func (d *Engulfing) isBullishEngulfingCandle(closedCandles []*ohlc.OHLC) bool {
 	}
 
 	return true
-}
-
-func (d *Engulfing) prepareOrder(closedCandle *ohlc.OHLC, direction broker.BuyDirection, size float64) broker.Order {
-	var (
-		targetPrice   = helper.CalcTargetPriceByPercentage(closedCandle.Close, targetInPercent, direction)
-		stopLossPrice = helper.CalcStopLossPriceByPercentage(closedCandle.Close, stopLossInPercent, direction)
-	)
-
-	d.clog.Debug("Prepare new order",
-		"Direction", direction.String(),
-		"Time", closedCandle.End,
-		"Close", closedCandle.Close,
-		"Target", targetInPercent,
-		"StopLoss", stopLossPrice,
-	)
-
-	return broker.NewMarketOrder(direction, size, d.instrument, targetPrice, stopLossPrice)
-}
-
-//nolint:dupl // strategyLong and strategyShort are symmetric by design
-func (d *Engulfing) strategyLong(closedCandles []*ohlc.OHLC) ([]broker.Order, []broker.Position) {
-	closedCandle := closedCandles[len(closedCandles)-1]
-	closePrice := closedCandle.Close
-	lowPrice := closedCandle.Low
-
-	if len(closedCandles) < minCandlesRequired {
-		return nil, nil
-	}
-
-	previousCandle := closedCandles[len(closedCandles)-2]
-
-	smaValue, err := d.sma.Value()
-	if err != nil {
-		slog.Warn("No SMA", "error", err)
-
-		return nil, nil
-	}
-
-	smaPrice := smaValue[sma.Value]
-
-	for i := range d.openPositions {
-		if d.openPositions[i].BuyDirection != broker.BuyDirectionLong {
-			continue
-		}
-
-		if closedCandle.Close > previousCandle.Close {
-			return nil, d.openPositions
-		}
-	}
-
-	if len(d.openPositions) > 0 {
-		return nil, nil
-	}
-
-	if closePrice < smaPrice && lowPrice < smaPrice {
-		d.clog.Debug("close is below SMA", "close", closePrice, "sma", smaPrice)
-
-		return nil, nil
-	}
-
-	if d.isBearishEngulfingCandle(closedCandles) {
-		toOpenNew := d.prepareOrder(closedCandle, broker.BuyDirectionLong, fullPositionSize)
-
-		return []broker.Order{toOpenNew}, []broker.Position{}
-	}
-
-	return nil, nil
-}
-
-//nolint:dupl // strategyShort and strategyLong are symmetric by design
-func (d *Engulfing) strategyShort(closedCandles []*ohlc.OHLC) ([]broker.Order, []broker.Position) {
-	closedCandle := closedCandles[len(closedCandles)-1]
-	closePrice := closedCandle.Close
-	lowPrice := closedCandle.Low
-
-	if len(closedCandles) < minCandlesRequired {
-		return nil, nil
-	}
-
-	previousCandle := closedCandles[len(closedCandles)-2]
-
-	smaValue, err := d.sma.Value()
-	if err != nil {
-		slog.Warn("No SMA", "error", err)
-
-		return nil, nil
-	}
-
-	smaPrice := smaValue[sma.Value]
-
-	for i := range d.openPositions {
-		if d.openPositions[i].BuyDirection != broker.BuyDirectionShort {
-			continue
-		}
-
-		if closedCandle.Close < previousCandle.Close {
-			return nil, d.openPositions
-		}
-	}
-
-	if len(d.openPositions) > 0 {
-		return nil, nil
-	}
-
-	if closePrice > smaPrice && lowPrice > smaPrice {
-		d.clog.Debug("close is above SMA", "close", closePrice, "sma", smaPrice)
-
-		return nil, nil
-	}
-
-	if d.isBullishEngulfingCandle(closedCandles) {
-		toOpenNew := d.prepareOrder(closedCandle, broker.BuyDirectionShort, fullPositionSize)
-
-		return []broker.Order{toOpenNew}, []broker.Position{}
-	}
-
-	return nil, nil
 }

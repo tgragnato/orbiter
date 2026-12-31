@@ -25,8 +25,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
-	"time"
-
 	"tgragnato.it/orbiter/pkg/indicator"
 	"tgragnato.it/orbiter/pkg/indicator/rsi"
 	"tgragnato.it/orbiter/pkg/ohlc"
@@ -175,9 +173,7 @@ func TestRSI_NotEnoughCandles(t *testing.T) {
 }
 
 func generateCandle(price float64) *ohlc.OHLC {
-	var o = ohlc.New("test", time.Now(), time.Minute, false)
-
-	o.NewPrice(price, o.Start)
+	o := &ohlc.OHLC{Open: price, High: price, Low: price, Close: price}
 	o.ForceClose()
 
 	return o

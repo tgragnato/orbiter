@@ -28,7 +28,6 @@ import (
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
 	"tgragnato.it/orbiter/pkg/strategy/rsi"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateTestCandles creates valid OHLC candles and calls ForceClose() on each.
@@ -54,14 +53,9 @@ func generateTestCandles(count int, startPrice, step float64) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       openPrice,
 			High:       high,
-			HighTime:   time.Time{},
 			Low:        low,
-			LowTime:    time.Time{},
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -79,19 +73,7 @@ func TestRSI_Name(t *testing.T) {
 	}
 }
 
-func TestRSI_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	rsiStrategy := rsi.New("test", time.Minute*60)
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := rsiStrategy.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
-	}
-}
-
-func TestRSI_Score_And_OnWarmUpCandle(t *testing.T) {
+func TestRSI_Score_And_Update(t *testing.T) {
 	t.Parallel()
 
 	t.Run("No WarmUp (Uninitialized Indicators)", func(t *testing.T) {
@@ -113,7 +95,7 @@ func TestRSI_Score_And_OnWarmUpCandle(t *testing.T) {
 		candles := generateTestCandles(50, 100.0, 2.0)
 
 		for _, c := range candles {
-			rsiStrategy.OnWarmUpCandle(c)
+			rsiStrategy.Update(c)
 		}
 
 		got := rsiStrategy.Score(candles)
@@ -129,7 +111,7 @@ func TestRSI_Score_And_OnWarmUpCandle(t *testing.T) {
 		candles := generateTestCandles(50, 500.0, -2.0)
 
 		for _, c := range candles {
-			rsiStrategy.OnWarmUpCandle(c)
+			rsiStrategy.Update(c)
 		}
 
 		got := rsiStrategy.Score(candles)

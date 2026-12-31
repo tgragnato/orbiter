@@ -1,4 +1,4 @@
-# Orbiter — Claude Instructions
+# Orbiter — Agents Instructions
 
 Read the following files before suggesting or generating any code:
 

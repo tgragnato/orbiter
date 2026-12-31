@@ -28,7 +28,6 @@ import (
 
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateTestCandles creates valid OHLC candles with correct High/Low boundaries and calls ForceClose().
@@ -54,14 +53,9 @@ func generateTestCandles(count int, startPrice, step float64) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       open,
 			High:       high,
-			HighTime:   time.Time{},
 			Low:        low,
-			LowTime:    time.Time{},
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -89,14 +83,9 @@ func generateSidewaysCandles(count int, basePrice float64) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       open,
 			High:       basePrice + 2.0,
-			HighTime:   time.Time{},
 			Low:        basePrice - 2.0,
-			LowTime:    time.Time{},
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -111,18 +100,6 @@ func TestRSIADX_Name(t *testing.T) {
 	rsiAdx := New("test", time.Minute*60)
 	if strategy.NameRSIADX != rsiAdx.Name() {
 		t.Fatalf("expected %q, got %q", strategy.NameRSIADX, rsiAdx.Name())
-	}
-}
-
-func TestRSIADX_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	rsiAdx := New("test", time.Minute*60)
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := rsiAdx.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
 	}
 }
 
@@ -150,7 +127,7 @@ func TestRSIADX_Score(t *testing.T) {
 		candles := generateSidewaysCandles(100, 100.0)
 
 		for _, candle := range candles {
-			rsiAdx.OnWarmUpCandle(candle)
+			rsiAdx.Update(candle)
 		}
 
 		got := rsiAdx.Score(candles)
@@ -167,7 +144,7 @@ func TestRSIADX_Score(t *testing.T) {
 		candles := generateTestCandles(100, 100.0, 1.0)
 
 		for _, candle := range candles {
-			rsiAdx.OnWarmUpCandle(candle)
+			rsiAdx.Update(candle)
 		}
 
 		got := rsiAdx.Score(candles)
@@ -184,7 +161,7 @@ func TestRSIADX_Score(t *testing.T) {
 		candles := generateTestCandles(100, 500.0, -1.0)
 
 		for _, candle := range candles {
-			rsiAdx.OnWarmUpCandle(candle)
+			rsiAdx.Update(candle)
 		}
 
 		got := rsiAdx.Score(candles)

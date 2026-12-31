@@ -3,7 +3,7 @@ package ml
 import (
 	"math"
 
-	"tgragnato.it/orbiter/internal/portfolio/features"
+	"tgragnato.it/orbiter/pkg/statistics"
 )
 
 const (
@@ -144,7 +144,7 @@ func Sortino(returns []float64) float64 {
 		return 0
 	}
 
-	mean := features.Mean(returns)
+	mean := statistics.Mean(returns)
 
 	// Downside deviation: RMS of min(0, r_t) over all observations.
 	sumSq := 0.0

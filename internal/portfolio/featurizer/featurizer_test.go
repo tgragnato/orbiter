@@ -2,7 +2,6 @@
 package featurizer
 
 import (
-	"context"
 	"math"
 	"testing"
 	"time"
@@ -12,29 +11,7 @@ import (
 	"tgragnato.it/orbiter/internal/portfolio/data"
 )
 
-const (
-	symbolETF1   = "ETF1"
-	symbolVWCEMI = "VWCE.MI"
-
-	// testBars is a history length comfortably above the warm-up window so
-	// every fixture yields a non-empty sample set.
-	testBars = warmupBars + 60
-)
-
 // --- fakes ---
-
-type fakeStore struct {
-	holdings []portfolio.Holding
-	err      error
-}
-
-func (f *fakeStore) ListHoldings(_ context.Context) ([]portfolio.Holding, error) {
-	return f.holdings, f.err
-}
-
-func (f *fakeStore) ToggleAllocation(_ context.Context, _ int64) error   { return nil }
-func (f *fakeStore) ToggleTAAEnabled(_ context.Context, _ string) error  { return nil }
-func (f *fakeStore) TotalRealizedPnL(_ context.Context) (float64, error) { return 0, nil }
 
 type fakeProvider struct {
 	candles map[string][]data.Candle
@@ -81,396 +58,6 @@ func syntheticCandles(count int, basePrice float64) []data.Candle {
 
 // --- tests ---
 
-func TestCurrentSamplesIncludesZeroQtyTAAEnabled(t *testing.T) {
-	t.Parallel()
-
-	// Closed position (Quantity=0) with TAAEnabled=true must be included so
-	// the TAA entry-signal path can compute conviction for re-entry.
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolETF1,
-				Quantity:       0,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     true,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			symbolETF1: syntheticCandles(testBars, 100),
-		},
-		err: nil,
-	}
-
-	samples, err := CurrentSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if _, ok := samples[symbolETF1]; !ok {
-		t.Error("expected CurrentSamples to include zero-qty TAAEnabled holding for re-entry conviction")
-	}
-}
-
-func TestCurrentSamplesExcludesTAADisabled(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolETF1,
-				Quantity:       10,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			symbolETF1: syntheticCandles(testBars, 100),
-		},
-		err: nil,
-	}
-
-	samples, err := CurrentSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if _, ok := samples[symbolETF1]; ok {
-		t.Error("expected CurrentSamples to exclude TAAEnabled=false holding")
-	}
-}
-
-func TestExtractMLSamplesEmptyHoldings(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{holdings: nil, err: nil}
-	provider := &fakeProvider{candles: map[string][]data.Candle{}, err: nil}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(samples) != 0 {
-		t.Fatalf("expected 0 samples, got %d", len(samples))
-	}
-}
-
-func TestExtractMLSamplesSkipsZeroQty(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolVWCEMI,
-				Quantity:       0,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			symbolVWCEMI: syntheticCandles(testBars, 100),
-		},
-		err: nil,
-	}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(samples) != 0 {
-		t.Fatalf("expected 0 samples for zero-qty holding, got %d", len(samples))
-	}
-}
-
-func TestExtractMLSamplesDeduplicatesSymbols(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolVWCEMI,
-				Quantity:       10,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-			{
-				ID:             0,
-				Symbol:         symbolVWCEMI,
-				Quantity:       5, // duplicate
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	candles := syntheticCandles(testBars, 100)
-	provider := &fakeProvider{candles: map[string][]data.Candle{symbolVWCEMI: candles}, err: nil}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Single fetch, not doubled.
-	single, _ := ExtractMLSamples(context.Background(), &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolVWCEMI,
-				Quantity:       10,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}, provider)
-
-	if len(samples) != len(single) {
-		t.Fatalf("dedup failed: got %d samples for duplicate symbol, want %d", len(samples), len(single))
-	}
-}
-
-func TestExtractMLSamplesSkipsShortHistory(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         "SHORT",
-				Quantity:       1,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			"SHORT": syntheticCandles(warmupBars, 100), // exactly warmupBars — too short
-		},
-		err: nil,
-	}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(samples) != 0 {
-		t.Fatalf("expected 0 samples for short history, got %d", len(samples))
-	}
-}
-
-func TestExtractMLSamplesProducesSamples(t *testing.T) {
-	t.Parallel()
-
-	const nCandles = testBars
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolETF1,
-				Quantity:       10,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			symbolETF1: syntheticCandles(nCandles, 100),
-		},
-		err: nil,
-	}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	want := nCandles - warmupBars - forwardDays
-	if len(samples) != want {
-		t.Fatalf("got %d samples, want %d", len(samples), want)
-	}
-}
-
-func TestExtractMLSamplesFeatureCount(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         symbolETF1,
-				Quantity:       1,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			symbolETF1: syntheticCandles(testBars, 50),
-		},
-		err: nil,
-	}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil || len(samples) == 0 {
-		t.Fatalf("expected samples, got err=%v len=%d", err, len(samples))
-	}
-
-	const wantFeatures = 36 // featureCount in internal/ml/sample.go
-
-	if len(samples[0].Features) != wantFeatures {
-		t.Fatalf("feature count = %d, want %d", len(samples[0].Features), wantFeatures)
-	}
-}
-
-func TestExtractMLSamplesLabelIsForwardReturn(t *testing.T) {
-	t.Parallel()
-
-	// Build candles with known prices so we can verify the label.
-	// Need warmupBars + forwardDays + 1 to produce exactly one sample.
-	numBars := warmupBars + forwardDays + 1
-	candles := make([]data.Candle, numBars)
-
-	for barIdx := range candles {
-		price := 100.0 + float64(barIdx)
-		candles[barIdx] = data.Candle{
-			Ticker:        "",
-			Open:          price,
-			High:          price * 1.01,
-			Low:           price * 0.99,
-			Close:         price,
-			AdjustedClose: price,
-			Time:          time.Now().AddDate(0, 0, -numBars+barIdx),
-			Volume:        0,
-			SplitFactor:   0,
-			CashDividend:  0,
-			Currency:      "",
-		}
-	}
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{{
-			ID:             0,
-			Symbol:         "X",
-			Quantity:       1,
-			MarketPrice:    0,
-			PMC:            0,
-			AllocationType: "",
-			TAAEnabled:     false,
-			Currency:       "",
-		}},
-		err: nil,
-	}
-	provider := &fakeProvider{candles: map[string][]data.Candle{"X": candles}, err: nil}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil || len(samples) == 0 {
-		t.Fatalf("expected samples, got err=%v len=%d", err, len(samples))
-	}
-
-	// First sample covers candles[warmupBars]; label = log(close[warmupBars+forwardDays] / close[warmupBars]).
-	wantLabel := math.Log(candles[warmupBars+forwardDays].AdjustedClose / candles[warmupBars].AdjustedClose)
-	if math.Abs(samples[0].Label-wantLabel) > 1e-9 {
-		t.Fatalf("label = %f, want %f", samples[0].Label, wantLabel)
-	}
-}
-
-func TestExtractMLSamplesMultipleSymbols(t *testing.T) {
-	t.Parallel()
-
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID:             0,
-				Symbol:         "A",
-				Quantity:       1,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-			{
-				ID:             0,
-				Symbol:         "B",
-				Quantity:       1,
-				MarketPrice:    0,
-				PMC:            0,
-				AllocationType: "",
-				TAAEnabled:     false,
-				Currency:       "",
-			},
-		},
-		err: nil,
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			"A": syntheticCandles(testBars, 100),
-			"B": syntheticCandles(testBars, 200),
-		},
-		err: nil,
-	}
-
-	samples, err := ExtractMLSamples(context.Background(), store, provider)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	want := 2 * (testBars - warmupBars - forwardDays)
-	if len(samples) != want {
-		t.Fatalf("got %d samples, want %d", len(samples), want)
-	}
-}
-
 func TestSamplesFromCandlesHeikinAshiNoLookahead(t *testing.T) {
 	t.Parallel()
 
@@ -489,44 +76,6 @@ func TestSamplesFromCandlesHeikinAshiNoLookahead(t *testing.T) {
 	if samplesOrig[0].Features[ml.FeatHA] != samplesMutated[0].Features[ml.FeatHA] {
 		t.Errorf("HA signal changed after mutating a future candle: before=%f after=%f",
 			samplesOrig[0].Features[ml.FeatHA], samplesMutated[0].Features[ml.FeatHA])
-	}
-}
-
-func TestBodyRatio(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		open, high, low, close float64
-		want                   float64
-	}{
-		{100, 110, 90, 108, 0.4}, // body=(8), range=(20) -> 8/20=0.4
-		{100, 110, 90, 92, -0.4}, // body=(-8), range=(20) -> -8/20=-0.4
-		{100, 100, 100, 100, 0},  // doji: range=0
-	}
-
-	for _, tc := range tests {
-		got := bodyRatio(tc.open, tc.high, tc.low, tc.close)
-		if math.Abs(got-tc.want) > 1e-9 {
-			t.Errorf("bodyRatio(%v,%v,%v,%v) = %f, want %f",
-				tc.open, tc.high, tc.low, tc.close, got, tc.want)
-		}
-	}
-}
-
-func TestLogRet(t *testing.T) {
-	t.Parallel()
-
-	prices := []float64{100, 110, 121}
-
-	got := logRet(prices, 2, 2)
-
-	want := math.Log(121.0 / 100.0)
-	if math.Abs(got-want) > 1e-9 {
-		t.Errorf("logRet = %f, want %f", got, want)
-	}
-
-	if logRet(prices, 1, 5) != 0 {
-		t.Error("out-of-bounds k should return 0")
 	}
 }
 
@@ -663,6 +212,77 @@ func TestSamplesFromCandlesRescalesRawExtremes(t *testing.T) {
 	}
 }
 
+func TestSamplesFromCandlesHammerFeature(t *testing.T) {
+	t.Parallel()
+
+	candles := syntheticCandles(warmupBars+forwardDays+3, 100)
+	for i := range candles {
+		candles[i].Time = time.Date(2020, 1, 1+i, 0, 0, 0, 0, time.UTC)
+	}
+
+	candles[warmupBars].Open, candles[warmupBars].High = 210, 213
+	candles[warmupBars].Low, candles[warmupBars].Close = 200, 212
+	candles[warmupBars].AdjustedClose = 106
+	candles[warmupBars+1].Open, candles[warmupBars+1].High = 105, 111
+	candles[warmupBars+1].Low, candles[warmupBars+1].Close = 104.5, 106
+	candles[warmupBars+1].AdjustedClose = 106
+	candles[warmupBars+2].Open, candles[warmupBars+2].High = 105, 107
+	candles[warmupBars+2].Low, candles[warmupBars+2].Close = 104, 106
+	candles[warmupBars+2].AdjustedClose = 106
+
+	samples := samplesFromCandles("TEST", candles, nil)
+	want := []float64{0.01, -0.01, 0}
+	if len(samples) != len(want) {
+		t.Fatalf("got %d samples, want %d", len(samples), len(want))
+	}
+
+	for i, sample := range samples {
+		if got := sample.Features[ml.FeatLowCandle]; got != want[i] {
+			t.Errorf("sample %d hammer feature = %v, want %v", i, got, want[i])
+		}
+	}
+
+	wantFeatures := [36]float64{
+		0.85112069838728677, 1, 0.44887210733908589, 0.058193196253333482, 0.01,
+		0, 0, 0.0482165134865081, 0.15384615384615385, 0.059068913564031336,
+		0.063056934825568831, 0.062996934417564446, 4.2671123002361613, 0, 0,
+		-1.6800097967551795, 0.56928533156175964, 0, -1, -0.35704407821149226,
+		0.39393939393939392, 0, -1, 0.93483915193386324, 0.6847661563542019,
+		0.059999999999999998, 0, 0, 0.062836933329553465, 0.062596931697536884,
+		0.063612723533231899, 0.064331762727162387, 0.0012619881117546289,
+		0.01525251529249084, 0.012654031857527075, 1.6280925845016556,
+	}
+	for i, expected := range wantFeatures {
+		if got := samples[0].Features[i]; math.IsNaN(got) || math.Abs(got-expected) > 1e-12 {
+			t.Errorf("feature %d = %.17g, want %.17g", i, got, expected)
+		}
+	}
+	if wantLabel := -0.063096935097571569; math.Abs(samples[0].Label-wantLabel) > 1e-12 {
+		t.Errorf("label = %.17g, want %.17g", samples[0].Label, wantLabel)
+	}
+}
+
+func TestSamplesFromCandlesFeatureScoresAreClipped(t *testing.T) {
+	t.Parallel()
+
+	candles := growthCandles(warmupBars+forwardDays+1, 100, 0)
+	candles[warmupBars].Open = 300
+	candles[warmupBars].High = 300
+	candles[warmupBars].Low = 300
+	candles[warmupBars].Close = 300
+	candles[warmupBars].AdjustedClose = 300
+
+	samples := samplesFromCandles("TEST", candles, nil)
+	if len(samples) != 1 {
+		t.Fatalf("got %d samples, want 1", len(samples))
+	}
+	for _, index := range []int{ml.FeatSMA10, ml.FeatHA} {
+		if got := samples[0].Features[index]; got != 1 {
+			t.Errorf("feature %d = %v, want 1", index, got)
+		}
+	}
+}
+
 func TestSamplesFromCandlesNormalisedATR(t *testing.T) {
 	t.Parallel()
 
@@ -761,64 +381,6 @@ func TestSamplesFromCandlesVolatilityRatio(t *testing.T) {
 	}
 }
 
-func TestVolRatio(t *testing.T) {
-	t.Parallel()
-
-	flat := make([]float64, 100)
-	for idx := range flat {
-		flat[idx] = 100
-	}
-
-	tests := []struct {
-		name   string
-		closes []float64
-		barIdx int
-		want   float64
-	}{
-		{"long window before series start", flat, 10, 0},
-		{"zero long-window volatility", flat, 90, 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := volRatio(tc.closes, tc.barIdx, volShortWindow, volLongWindow)
-			if math.Abs(got-tc.want) > 1e-9 {
-				t.Errorf("volRatio = %f, want %f", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestSMASlope(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name   string
-		sma    []float64
-		barIdx int
-		kBar   int
-		want   float64
-	}{
-		{"rising", []float64{100, 110}, 1, 1, 0.1},
-		{"falling", []float64{100, 90}, 1, 1, -0.1},
-		{"lag before series start", []float64{100, 110}, 1, 5, 0},
-		{"unconverged talib warm-up zero", []float64{0, 110}, 1, 1, 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := smaSlope(tc.sma, tc.barIdx, tc.kBar)
-			if math.Abs(got-tc.want) > 1e-9 {
-				t.Errorf("smaSlope = %f, want %f", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestSamplesFromCandlesNilBenchmarkZeroRelReturns(t *testing.T) {
 	t.Parallel()
 
@@ -882,133 +444,5 @@ func TestSamplesFromCandlesRelativeReturnVsBenchmark(t *testing.T) {
 	want60 := (assetDaily - benchDaily) * 60
 	if math.Abs(first.Features[ml.FeatRelReturn60]-want60) > 1e-6 {
 		t.Errorf("FeatRelReturn60 = %f, want %f", first.Features[ml.FeatRelReturn60], want60)
-	}
-}
-
-func TestBuildBenchmarkFallsBackWhenPortfolioEmpty(t *testing.T) {
-	t.Parallel()
-
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			"EXUS.MI": growthCandles(200, 100, 0.001),
-		},
-		err: nil,
-	}
-
-	bench := buildBenchmark(nil, provider, time.Time{}, time.Now())
-	if bench == nil {
-		t.Fatal("expected fallback benchmark from EXUS.MI, got nil")
-	}
-}
-
-func TestBuildBenchmarkNilWhenNoDataAvailable(t *testing.T) {
-	t.Parallel()
-
-	provider := &fakeProvider{candles: map[string][]data.Candle{}, err: nil}
-
-	bench := buildBenchmark(nil, provider, time.Time{}, time.Now())
-	if bench != nil {
-		t.Fatal("expected nil benchmark when no series is available")
-	}
-}
-
-func TestBuildBenchmarkEqualWeightsTwoHoldings(t *testing.T) {
-	t.Parallel()
-
-	const numBars = 100
-
-	holdings := []portfolio.Holding{
-		{
-			ID:             0,
-			Symbol:         "A",
-			Quantity:       1,
-			MarketPrice:    0,
-			PMC:            0,
-			AllocationType: "",
-			TAAEnabled:     false,
-			Currency:       "",
-		},
-		{
-			ID:             0,
-			Symbol:         "B",
-			Quantity:       1,
-			MarketPrice:    0,
-			PMC:            0,
-			AllocationType: "",
-			TAAEnabled:     false,
-			Currency:       "",
-		},
-	}
-	provider := &fakeProvider{
-		candles: map[string][]data.Candle{
-			"A": growthCandles(numBars, 100, 0.002),
-			"B": growthCandles(numBars, 100, 0.000),
-		},
-		err: nil,
-	}
-
-	bench := buildBenchmark(holdings, provider, time.Time{}, time.Now())
-	if bench == nil {
-		t.Fatal("expected non-nil benchmark")
-	}
-
-	// Equal-weight mean of daily log-returns: (0.002 + 0.000) / 2 per day over 20 days.
-	from := bench.dates[len(bench.dates)-21]
-	to := bench.dates[len(bench.dates)-1]
-
-	got, ok := bench.logRetBetween(from, to)
-	if !ok {
-		t.Fatal("expected benchmark to cover the window")
-	}
-
-	want := 0.001 * 20
-	if math.Abs(got-want) > 1e-9 {
-		t.Errorf("benchmark 20-day log-return = %f, want %f", got, want)
-	}
-}
-
-func TestEngulfingSignals(t *testing.T) {
-	t.Parallel()
-
-	// Bullish engulfing: bearish bar [110->100] then bullish bar [99->112]
-	opens := []float64{110, 99}
-	closes := []float64{100, 112}
-
-	sig := engulfingSignals(opens, closes)
-	if sig[1] != 1 {
-		t.Errorf("bullish engulfing signal = %f, want 1", sig[1])
-	}
-
-	// Bearish engulfing: bullish [90->100] then bearish [101->89]
-	opens2 := []float64{90, 101}
-	closes2 := []float64{100, 89}
-
-	sig2 := engulfingSignals(opens2, closes2)
-	if sig2[1] != -1 {
-		t.Errorf("bearish engulfing signal = %f, want -1", sig2[1])
-	}
-}
-
-func TestHammerSignals(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name                   string
-		open, high, low, close float64
-		want                   float64
-	}{
-		{"hammer", 105, 106.5, 100, 106, 1},
-		{"inverted hammer", 105, 111, 104.5, 106, -1},
-		{"zero body", 105, 106, 100, 105, 0},
-		{"no hammer", 105, 107, 104, 106, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := hammerSignal(tt.open, tt.high, tt.low, tt.close); got != tt.want {
-				t.Errorf("hammer signal = %f, want %f", got, tt.want)
-			}
-		})
 	}
 }

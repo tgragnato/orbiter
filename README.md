@@ -102,7 +102,7 @@ Settings seeded and validated include:
 ### ML Engine
 
 - Random forest regressor trained on 36-feature EOD sample vectors
-- Features in six groups: batch go-talib indicators (0–12), streaming `ScoredStrategy` conviction scores (13–22), incremental `pkg/indicator` outputs (23–25), relative strength vs the portfolio benchmark plus medium-term momentum (26–29), the primary trend regime from SMA50/SMA200 distance and SMA50 slope (30–32), and the volatility regime from normalised ATR and the σ20/σ60 compression ratio (33–35)
+- Features in six groups: indicators and candlestick features (0–12), streaming `strategy.Strategy` conviction scores (13–22), incremental `pkg/indicator` outputs (23–25), relative strength vs the portfolio benchmark plus medium-term momentum (26–29), the primary trend regime from SMA50/SMA200 distance and SMA50 slope (30–32), and the volatility regime from normalised ATR and the σ20/σ60 compression ratio (33–35)
 - Walk-forward cross-validation with configurable train/test/embargo windows; all folds merged into a single ensemble via `MergeForests`
 - 24-hour auto-scheduling; best forest persisted to PostgreSQL and conviction scores seeded on restart
 
@@ -144,8 +144,8 @@ main.go
             │
             ├─ [goroutine] mlRunner  (1h auto-schedule)
             │    ├─ featurizer.ExtractMLSamples  ──► portfolio store + Yahoo data
-            │    │    ├─ go-talib batch indicators       (features 0–12)
-            │    │    └─ strategy.ScoredStrategy scores  (features 13–22)
+            │    │    ├─ indicators and candlestick features (features 0–12)
+            │    │    └─ strategy.Strategy scores  (features 13–22)
             │    └─ ml.Engine  (Random Forest, WalkForward CV)
             │
             ├─ [goroutine] taa.Engine  (1h ticker)

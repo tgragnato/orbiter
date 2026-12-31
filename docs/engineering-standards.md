@@ -129,7 +129,7 @@ Log levels:
 | `Warn` | Recoverable anomalies (PMC unavailable, TAA evaluation skipped) |
 | `Error` | Failures that affect correctness and require investigation |
 
-Never use `slog.Info` unconditionally inside `OnCandle` or `OnWarmUpCandle`. These are called on every candle across all active instruments — even a single `Info` per call generates thousands of log lines per day.
+Never use `slog.Info` unconditionally inside a strategy's `Update`. It is called on every candle across all active instruments — even a single `Info` per call generates thousands of log lines per day.
 
 ---
 
@@ -191,20 +191,7 @@ Rules:
 - Never call `time.LoadLocation` in business logic; parse external timestamps with a fixed offset, then immediately normalise: `t.UTC()`
 - Embed the Go timezone database in `main.go` so TUI display works in containers: `import _ "time/tzdata"`
 
-**Strategies must support overnight positions.** They must not filter signals based on time-of-day or timezone. Historically, such filters were responsible for missed signals and subtle UTC-vs-local bugs. Time-based filtering is a portfolio-level concern, not a strategy concern.
-
-```go
-// wrong — UTC hour filter in strategy; violates overnight support
-if closedCandle.End.Hour() < 10 || closedCandle.End.Hour() > 20 {
-    return
-}
-
-// correct — no time-of-day filtering in strategies
-func (s *StochRSI) OnCandle(closedCandle *ohlc.OHLC) {
-    s.feedIndicator(closedCandle)
-    // evaluate signal purely on indicator values
-}
-```
+Strategy scoring must not filter candles based on time-of-day or timezone. Time-based filtering is a portfolio-level concern, not a scoring-strategy concern.
 
 ---
 
@@ -275,30 +262,24 @@ Use `DATA-DOG/go-sqlmock` to verify that code issues the correct SQL with the co
 
 ## Strategy Interface Contract
 
-Every strategy must implement `internal/strategy.Strategy`:
+Scoring strategies implement `pkg/strategy.Strategy`:
 
 ```go
 type Strategy interface {
+    Name() string
     GetCandleDuration() time.Duration
-    OnWarmUpCandle(closedCandle *ohlc.OHLC)
-    OnCandle(closedCandle *ohlc.OHLC)
-    OnTick(tick *tick.Tick)
+    GetWarmUpCandleAmount() uint
+    Update(closedCandle *ohlc.OHLC)
+    Score(window []*ohlc.OHLC) float64
 }
 ```
 
-Strategies that participate in the ML feature pipeline must additionally implement `ScoredStrategy`:
-
-```go
-type ScoredStrategy interface {
-    Strategy
-    Score(candles []*ohlc.OHLC) float64
-}
-```
+The metadata methods expose the values declared by each strategy. Legacy durations and warm-up values are not used to configure the featurizer and do not necessarily describe its daily candles or minimum scoring window.
 
 ### Score() Contract
 
-- Return value is in `[-1.0, +1.0]`; positive means bullish conviction, negative means bearish
-- `Score()` **reads** indicator state populated by the most recent `OnCandle` call; it must **not mutate** any state
+- New implementations should return values in `[-1.0, +1.0]`; some existing implementations exceed that range and are preserved for ML compatibility
+- `Score()` **reads** indicator state populated by the most recent `Update` call and, where required, the supplied candle window; it must **not mutate** any state
 - Return `0.0` when the strategy has insufficient data to produce a conviction (warm-up not complete, indicator error)
 - `Score()` is called by the ML engine between candles, not during; it must be fast (no I/O)
 
@@ -324,13 +305,9 @@ func (d *RSI) Score(_ []*ohlc.OHLC) float64 {
 }
 ```
 
-### OnCandle vs OnTick
+### Candle updates
 
-- `OnCandle` receives a fully closed OHLC bar. Feed indicators here. Evaluate bar-based signals here.
-- `OnTick` receives live price updates within an open bar. Use for intrabar breakout entry only.
-- `OnWarmUpCandle` receives historical bars during indicator warm-up. Feed indicators; do not emit signals.
-
-**Never** call `feedIndicator` more than once per candle (double-feed corrupts circular buffers and SMAs).
+`Update` receives each historical OHLC bar once, both during warm-up and when producing samples. Some window-based strategies do not retain state. Double-feeding corrupts incremental indicators and buffers.
 
 ---
 
@@ -338,11 +315,11 @@ func (d *RSI) Score(_ []*ohlc.OHLC) float64 {
 
 ### Dispatcher / ReadModel Separation
 
-Producers (strategies, TAA engine) call `Dispatcher.Dispatch(msg)`. Consumers (TUI) read via `ReadModel.Pending()`. They share a `MemoryDispatcher` through the `signal.Runtime` struct.
+Producers such as the TAA engine call `Dispatcher.Dispatch(msg)`. Consumers (TUI) read via `ReadModel.Pending()`. They share a `MemoryDispatcher` through the `signal.Runtime` struct. Scoring strategies do not dispatch signals.
 
 ```
 signal.Runtime
-  └─ MemoryDispatcher  ←  strategies / TAA engine (write)
+  └─ MemoryDispatcher  ←  TAA engine (write)
   └─ ReadModel         →  TUI Tab 2 (read, non-blocking)
 ```
 
@@ -350,8 +327,8 @@ signal.Runtime
 
 | Type | Emitted by | Meaning |
 |---|---|---|
-| `BUY` | Strategies | Open a new position |
-| `SELL` | Strategies | Close an open position |
+| `BUY` | TAA engine | Open a new position |
+| `SELL` | TAA engine | Close an open position |
 | `REBALANCE` | TAA engine | Adjust satellite allocation |
 | `CORE_PMC_FLOOR_ALERT` | TAA engine | Core holding at or below purchase cost |
 

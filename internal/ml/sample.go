@@ -3,7 +3,7 @@
 package ml
 
 // Feature index constants — keep in sync with featureCount.
-// Indices 0–12: batch indicators (go-talib over EOD arrays).
+// Indices 0–12: indicators and candlestick features.
 // Indices 13–22: conviction scores from ScoredStrategy implementations.
 // Indices 23–25: incremental indicators from pkg/indicator/stoch and pkg/indicator/round.
 // Indices 26–29: relative strength vs the portfolio benchmark and medium-term momentum.

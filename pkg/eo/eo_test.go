@@ -24,8 +24,6 @@ package eo
 
 import (
 	"testing"
-	"time"
-
 	"tgragnato.it/orbiter/pkg/ohlc"
 )
 
@@ -62,10 +60,7 @@ func Test_riskLevelLow(t *testing.T) {
 }
 
 func generateCandle(diff float64) *ohlc.OHLC {
-	now := time.Now()
-	candle := ohlc.New("test", now, time.Minute, false)
-	candle.NewPrice(10, now)
-	candle.NewPrice(10+diff, now)
+	candle := &ohlc.OHLC{Open: 10, High: 10 + diff, Low: 10, Close: 10 + diff}
 	candle.ForceClose()
 
 	return candle

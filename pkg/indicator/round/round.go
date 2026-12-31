@@ -131,3 +131,8 @@ func (rn *Number) Value() (map[string]float64, error) {
 
 	return result, nil
 }
+
+// ValueResultKeys returns the map keys produced by Value.
+func (rn *Number) ValueResultKeys() []string {
+	return []string{LowerRoundNumberWeak, LowerRoundNumberStrong, UpperRoundNumberWeak, UpperRoundNumberStrong}
+}

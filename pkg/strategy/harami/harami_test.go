@@ -28,7 +28,6 @@ import (
 
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateTestCandles creates valid OHLC candles with ForceClose() applied.
@@ -54,14 +53,9 @@ func generateTestCandles(count int, startPrice, step float64) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       open,
 			High:       high,
-			HighTime:   time.Time{},
 			Low:        low,
-			LowTime:    time.Time{},
 			Close:      closeVal,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -76,39 +70,6 @@ func TestHarami_Name(t *testing.T) {
 	harami := New("test", time.Minute*60)
 	if strategy.NameHarami != harami.Name() {
 		t.Fatalf("expected %q, got %q", strategy.NameHarami, harami.Name())
-	}
-}
-
-func TestHarami_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	harami := New("test", time.Minute*60)
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := harami.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
-	}
-}
-
-func TestHarami_OnWarmUpCandle(t *testing.T) {
-	t.Parallel()
-
-	harami := New("test", time.Minute*60)
-	// CircularBuffer requires at least 7 candles to be populated
-	candles := generateTestCandles(7, 100.0, 1.0)
-
-	for _, c := range candles {
-		harami.OnWarmUpCandle(c)
-	}
-
-	maxLow, err := harami.previousLows.Min()
-	if err != nil {
-		t.Fatalf("expected previousLows buffer to be populated, got error: %v", err)
-	}
-
-	if maxLow == 0 {
-		t.Errorf("expected non-zero minimum low from buffer")
 	}
 }
 
@@ -128,7 +89,7 @@ func TestHarami_Score(t *testing.T) {
 		}
 	})
 
-	t.Run("Zero Previous Body", func(t *testing.T) { //nolint:dupl // distinct test case despite structural similarity
+	t.Run("Zero Previous Body", func(t *testing.T) {
 		t.Parallel()
 
 		harami := New("test", time.Minute*60)
@@ -138,14 +99,9 @@ func TestHarami_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        99.0,
-			LowTime:    time.Time{},
 			Close:      100.0,
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		prev.ForceClose()
 
@@ -153,14 +109,9 @@ func TestHarami_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       102.0,
-			HighTime:   time.Time{},
 			Low:        99.5,
-			LowTime:    time.Time{},
 			Close:      101.5,
-			Start:      time.Now().Add(time.Hour),
-			End:        time.Now().Add(time.Hour * 2),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now().Add(time.Hour),
 		}
 		current.ForceClose()
 
@@ -170,7 +121,7 @@ func TestHarami_Score(t *testing.T) {
 		}
 	})
 
-	t.Run("Bullish Harami (Positive Score)", func(t *testing.T) { //nolint:dupl // distinct scenario
+	t.Run("Bullish Harami (Positive Score)", func(t *testing.T) {
 		t.Parallel()
 
 		harami := New("test", time.Minute*60)
@@ -180,14 +131,9 @@ func TestHarami_Score(t *testing.T) {
 			Instrument: "",
 			Open:       100.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        79.0,
-			LowTime:    time.Time{},
 			Close:      80.0, // body = 20
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		prev.ForceClose()
 
@@ -195,14 +141,9 @@ func TestHarami_Score(t *testing.T) {
 			Instrument: "",
 			Open:       82.0,
 			High:       86.0,
-			HighTime:   time.Time{},
 			Low:        81.0,
-			LowTime:    time.Time{},
 			Close:      84.0, // body = 2
-			Start:      time.Now().Add(time.Hour),
-			End:        time.Now().Add(time.Hour * 2),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now().Add(time.Hour),
 		}
 		current.ForceClose()
 
@@ -212,7 +153,7 @@ func TestHarami_Score(t *testing.T) {
 		}
 	})
 
-	t.Run("Bearish Harami (Negative Score)", func(t *testing.T) { //nolint:dupl // distinct scenario
+	t.Run("Bearish Harami (Negative Score)", func(t *testing.T) {
 		t.Parallel()
 
 		harami := New("test", time.Minute*60)
@@ -222,14 +163,9 @@ func TestHarami_Score(t *testing.T) {
 			Instrument: "",
 			Open:       80.0,
 			High:       101.0,
-			HighTime:   time.Time{},
 			Low:        79.0,
-			LowTime:    time.Time{},
 			Close:      100.0, // body = 20
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		prev.ForceClose()
 
@@ -237,14 +173,9 @@ func TestHarami_Score(t *testing.T) {
 			Instrument: "",
 			Open:       98.0,
 			High:       99.0,
-			HighTime:   time.Time{},
 			Low:        95.0,
-			LowTime:    time.Time{},
 			Close:      96.0, // body = 2
-			Start:      time.Now().Add(time.Hour),
-			End:        time.Now().Add(time.Hour * 2),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now().Add(time.Hour),
 		}
 		current.ForceClose()
 

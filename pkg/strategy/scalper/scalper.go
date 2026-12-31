@@ -19,54 +19,22 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+// Package scalper scores candle-direction divergence.
 package scalper
 
 import (
-	"fmt"
-	"log/slog"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
-// scalper targets a small profit.
-// Entry: Do counter trade after a number of candles were in the same buy direction.
-type scalper struct {
-	clog          *slog.Logger
-	openPositions []broker.Position
-	openOrders    []broker.Order
-	currentTick   tick.Tick
-}
+type scalper struct{}
 
-const (
-	targetPercent   = 0.12
-	stopLossPercent = 0.25
-	candleDuration  = 5
-	percentDivisor  = 100.0
-)
+const candleDuration = 5
 
-// New creates a new scalper strategy for the given instrument.
-func New(instrument string) *scalper {
-	clog := slog.With("INSTRUMENT", instrument)
-
-	scalperInst := &scalper{
-		clog: clog,
-		currentTick: tick.Tick{
-			ID:         0,
-			Datetime:   time.Time{},
-			Instrument: "",
-			Bid:        0,
-			Ask:        0,
-		},
-		openPositions: nil,
-		openOrders:    nil,
-	}
-
-	return scalperInst
-}
+// New creates a candle-direction scorer.
+func New(_ string) *scalper { return &scalper{} }
 
 func (mr *scalper) GetCandleDuration() time.Duration {
 	return time.Minute * candleDuration
@@ -80,54 +48,7 @@ func (mr *scalper) Name() string {
 	return strategy.NameScalper
 }
 
-func (mr *scalper) OnCandle(closedCandles []*ohlc.OHLC) ([]broker.Order, []broker.Order, []broker.Position) {
-	const candles = 10
-
-	if len(mr.openPositions) > 0 {
-		return nil, nil, nil
-	}
-
-	if len(closedCandles) < candles {
-		return nil, nil, nil
-	}
-
-	closedCandle := closedCandles[len(closedCandles)-1]
-
-	buyDirection := getBuyDirection(closedCandle)
-
-	for i := len(closedCandles) - candles; i < len(closedCandles)-1; i++ {
-		candleDirection := getBuyDirection(closedCandles[i])
-		if candleDirection == buyDirection {
-			// Candles before closedCandle needs to have a different direction.
-			return nil, nil, nil
-		}
-	}
-
-	newOrder, err := mr.createOrder(closedCandle, buyDirection, 1)
-	if err != nil {
-		mr.clog.Error("createOrder() failed", "error", err)
-
-		return nil, nil, nil
-	}
-
-	return []broker.Order{newOrder}, nil, nil
-}
-
-func (mr *scalper) OnOrder(openOrders []broker.Order) {
-	mr.openOrders = openOrders
-}
-
-func (mr *scalper) OnPosition(openPositions, _ []broker.Position) {
-	mr.openPositions = openPositions
-}
-
-func (mr *scalper) OnTick(currentTick tick.Tick) ([]broker.Order, []broker.Order, []broker.Position) {
-	mr.currentTick = currentTick
-
-	return nil, nil, nil
-}
-
-func (mr *scalper) OnWarmUpCandle(_ *ohlc.OHLC) {}
+func (mr *scalper) Update(_ *ohlc.OHLC) {}
 
 // Score returns a continuous conviction in [-1.0, +1.0] based on the number of
 // prior candles that are in the opposite direction of the last candle.
@@ -152,7 +73,7 @@ func (mr *scalper) Score(closedCandles []*ohlc.OHLC) float64 {
 	// Calculate continuous score: (opposite count / total-1) * sign.
 	score := float64(oppositeCount) / float64(total-1)
 
-	if lastDir == broker.BuyDirectionLong {
+	if lastDir {
 		// Last candle long, opposite candles are short -> buy signal (positive score).
 		return score
 	}
@@ -161,80 +82,4 @@ func (mr *scalper) Score(closedCandles []*ohlc.OHLC) float64 {
 	return -score
 }
 
-func (mr *scalper) String() string {
-	return mr.Name()
-}
-
-func (mr *scalper) calcStopLossPrice(
-	direction broker.BuyDirection,
-	currentTick tick.Tick,
-	percentage float64,
-) (float64, error) {
-	switch direction {
-	case broker.BuyDirectionLong:
-		currentPrice := currentTick.Ask
-		percentFrom := currentPrice / percentDivisor * percentage
-
-		return currentPrice - percentFrom, nil
-	case broker.BuyDirectionShort:
-		currentPrice := currentTick.Bid
-		percentFrom := currentPrice / percentDivisor * percentage
-
-		return currentPrice + percentFrom, nil
-	default:
-		return 0, broker.ErrUnknownBuyDirection
-	}
-}
-
-func (mr *scalper) calcTargetPrice(
-	direction broker.BuyDirection,
-	currentTick tick.Tick,
-	percentage float64,
-) (float64, error) {
-	switch direction {
-	case broker.BuyDirectionLong:
-		currentPrice := currentTick.Ask
-		percentFrom := currentPrice / percentDivisor * percentage
-
-		return currentPrice + percentFrom, nil
-	case broker.BuyDirectionShort:
-		currentPrice := currentTick.Bid
-		percentFrom := currentPrice / percentDivisor * percentage
-
-		return currentPrice - percentFrom, nil
-	default:
-		return 0, broker.ErrUnknownBuyDirection
-	}
-}
-
-func (mr *scalper) createOrder(openOHLC *ohlc.OHLC, direction broker.BuyDirection, size float64) (broker.Order, error) {
-	targetPrice, err := mr.calcTargetPrice(direction, mr.currentTick, targetPercent)
-	if err != nil {
-		return broker.Order{}, fmt.Errorf("calcTargetPrice() failed: %w", err)
-	}
-
-	stopLossPrice, err := mr.calcStopLossPrice(direction, mr.currentTick, stopLossPercent)
-	if err != nil {
-		return broker.Order{}, fmt.Errorf("calcStopLossPrice() failed: %w", err)
-	}
-
-	mr.clog.Debug("Creating new order",
-		"Direction", direction.String(),
-		"Time", mr.currentTick.Datetime,
-		"CurrentTick.Bid", mr.currentTick.Bid,
-		"CurrentTick.Ask", mr.currentTick.Ask,
-		"TargetPrice", targetPrice,
-		"StopLossPrice", stopLossPrice,
-		"OHLC.Age", openOHLC.Age(mr.currentTick.Datetime).String(),
-	)
-
-	return broker.NewMarketOrder(direction, size, openOHLC.Instrument, targetPrice, stopLossPrice), nil
-}
-
-func getBuyDirection(candle *ohlc.OHLC) broker.BuyDirection {
-	if candle.PerformanceInPercentage() >= 0 {
-		return broker.BuyDirectionLong
-	}
-
-	return broker.BuyDirectionShort
-}
+func getBuyDirection(candle *ohlc.OHLC) bool { return candle.PerformanceInPercentage() >= 0 }

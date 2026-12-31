@@ -28,7 +28,6 @@ import (
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
 	"tgragnato.it/orbiter/pkg/strategy/lowcandle"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
 // generateTestCandles creates valid OHLC candles with ForceClose() applied.
@@ -50,14 +49,9 @@ func generateTestCandles(count int, basePrice float64) []*ohlc.OHLC {
 			Instrument: "",
 			Open:       openPrice,
 			High:       high,
-			HighTime:   time.Time{},
 			Low:        low,
-			LowTime:    time.Time{},
 			Close:      closePrice,
-			Start:      start.Add(time.Duration(idx) * time.Hour),
-			End:        start.Add(time.Duration(idx+1) * time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       start.Add(time.Duration(idx) * time.Hour),
 		}
 		candle.ForceClose()
 		candles[idx] = candle
@@ -75,20 +69,8 @@ func TestLowCandle_Name(t *testing.T) {
 	}
 }
 
-func TestLowCandle_OnTick_NoOrders(t *testing.T) {
-	t.Parallel()
-
-	lc := lowcandle.New("test", time.Minute*60)
-	currentTick := tick.New("test", time.Now(), 100, 100)
-
-	toOpen, _, _ := lc.OnTick(currentTick)
-	if len(toOpen) != 0 {
-		t.Fatalf("expected 0 orders, got %d", len(toOpen))
-	}
-}
-
 //nolint:funlen // test function covers multiple subtests; splitting would reduce readability
-func TestLowCandle_Score_And_OnWarmUpCandle(t *testing.T) {
+func TestLowCandle_Score_And_Update(t *testing.T) {
 	t.Parallel()
 
 	t.Run("No WarmUp (Empty Buffers)", func(t *testing.T) {
@@ -110,7 +92,7 @@ func TestLowCandle_Score_And_OnWarmUpCandle(t *testing.T) {
 		warmUp := generateTestCandles(7, 100.0)
 
 		for _, c := range warmUp {
-			lowCandleInst.OnWarmUpCandle(c)
+			lowCandleInst.Update(c)
 		}
 
 		// Close price inside range
@@ -129,7 +111,7 @@ func TestLowCandle_Score_And_OnWarmUpCandle(t *testing.T) {
 		warmUp := generateTestCandles(7, 100.0)
 
 		for _, c := range warmUp {
-			lowCandleInst.OnWarmUpCandle(c)
+			lowCandleInst.Update(c)
 		}
 
 		// Historical Low is 98.0, High is 104.5 -> totalRange = 6.5
@@ -138,14 +120,9 @@ func TestLowCandle_Score_And_OnWarmUpCandle(t *testing.T) {
 			Instrument: "",
 			Open:       93.0,
 			High:       94.0,
-			HighTime:   time.Time{},
 			Low:        90.0,
-			LowTime:    time.Time{},
 			Close:      91.5,
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		breakoutCandle.ForceClose()
 
@@ -162,7 +139,7 @@ func TestLowCandle_Score_And_OnWarmUpCandle(t *testing.T) {
 		warmUp := generateTestCandles(7, 100.0)
 
 		for _, c := range warmUp {
-			lowCandleInst.OnWarmUpCandle(c)
+			lowCandleInst.Update(c)
 		}
 
 		// Create a candle with Close = 110.0 (above max high 104.5)
@@ -170,14 +147,9 @@ func TestLowCandle_Score_And_OnWarmUpCandle(t *testing.T) {
 			Instrument: "",
 			Open:       108.0,
 			High:       111.0,
-			HighTime:   time.Time{},
 			Low:        107.0,
-			LowTime:    time.Time{},
 			Close:      110.0,
-			Start:      time.Now(),
-			End:        time.Now().Add(time.Hour),
-			Duration:   0,
-			Gaps:       false,
+			Time:       time.Now(),
 		}
 		breakoutCandle.ForceClose()
 

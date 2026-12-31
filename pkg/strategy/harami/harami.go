@@ -19,61 +19,30 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package harami implements the bullish harami candlestick pattern strategy.
+// Package harami scores candlestick body ratios.
 package harami
 
 import (
-	"fmt"
-	"log/slog"
 	"math"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
-	"tgragnato.it/orbiter/pkg/circularbuffer"
-	"tgragnato.it/orbiter/pkg/helper"
-	"tgragnato.it/orbiter/pkg/indicator/sma"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
-// Buy if current closed candle is a bullish harami candle and market is still above SMA 200
-// Source: https://www.youtube.com/watch?v=_9Bmxylp63Y
-
-// Harami is a strategy based on the bullish harami candlestick pattern.
-type Harami struct {
-	clog          *slog.Logger
-	instrument    string
-	sma           *sma.SMA
-	previousLows  *circularbuffer.CircularBuffer
-	previousHighs *circularbuffer.CircularBuffer
-	ohlcPeriod    time.Duration
-	openPositions []broker.Position
-}
+// Harami scores candle-body ratios from a candle window.
+type Harami struct{ ohlcPeriod time.Duration }
 
 const (
-	targetInPercent      = 5.0
-	stopLossInPercent    = 0.5
-	smaCandles           = 200
-	previousCandlesCount = 7
-	defaultOrderSize     = 1.0
-	minCandlesForScore   = 2
+	smaCandles         = 200
+	minCandlesForScore = 2
 )
 
-// New creates a new Harami strategy instance for the given instrument and candle duration.
-func New(instrument string, candleDuration time.Duration) *Harami {
-	clog := slog.With("INSTRUMENT", instrument, "CANDLE", candleDuration)
+// New creates a Harami scorer.
+func New(_ string, candleDuration time.Duration) *Harami { return &Harami{ohlcPeriod: candleDuration} }
 
-	return &Harami{
-		clog:          clog,
-		instrument:    instrument,
-		sma:           sma.New(smaCandles),
-		previousLows:  circularbuffer.New(previousCandlesCount, previousCandlesCount),
-		previousHighs: circularbuffer.New(previousCandlesCount, previousCandlesCount),
-		ohlcPeriod:    candleDuration,
-		openPositions: nil,
-	}
-}
+// Update leaves state unchanged because scoring uses the supplied window.
+func (h *Harami) Update(_ *ohlc.OHLC) {}
 
 // GetCandleDuration returns the candle duration used by this strategy.
 func (h *Harami) GetCandleDuration() time.Duration {
@@ -88,74 +57,6 @@ func (h *Harami) GetWarmUpCandleAmount() uint {
 // Name returns the strategy name.
 func (h *Harami) Name() string {
 	return strategy.NameHarami
-}
-
-// OnCandle processes a closed candle and returns orders to open, close, and positions to close.
-func (h *Harami) OnCandle(
-	closedCandles []*ohlc.OHLC,
-) (toOpen, toClose []broker.Order, toClosePositions []broker.Position) { //nolint:nonamedreturns // satisfy gocritic
-	closedCandle := closedCandles[len(closedCandles)-1]
-
-	closePrice := closedCandle.Close
-
-	defer h.feedIndicator(closedCandle)
-
-	smaValue, err := h.sma.Value()
-	if err != nil {
-		slog.Warn("No SMA", "error", err)
-
-		return nil, nil, nil
-	}
-
-	smaPrice := smaValue[sma.Value]
-
-	if len(h.openPositions) > 0 {
-		if closePrice < smaPrice {
-			return nil, nil, h.openPositions
-		}
-
-		previousCandlesHigh, err := h.previousHighs.Max()
-		if err != nil {
-			return nil, nil, nil
-		}
-
-		if closedCandle.Close > previousCandlesHigh {
-			return nil, nil, h.openPositions
-		}
-
-		return nil, nil, nil
-	}
-
-	latestCandle := closedCandles[len(closedCandles)-1]
-
-	secondLatestCandle := closedCandles[len(closedCandles)-2]
-	if h.isHaramiLong(secondLatestCandle, latestCandle) {
-		toOpenNew := h.prepareOrder(closedCandle, broker.BuyDirectionLong, defaultOrderSize)
-
-		return []broker.Order{toOpenNew}, []broker.Order{}, []broker.Position{}
-	}
-
-	h.clog.Debug("no harami long candle found", "candle", closedCandle)
-
-	return nil, nil, nil
-}
-
-// OnOrder is called when orders are updated (no-op for this strategy).
-func (h *Harami) OnOrder(_ []broker.Order) {}
-
-// OnPosition is called when positions are updated (no-op for this strategy).
-func (h *Harami) OnPosition(_, _ []broker.Position) {}
-
-// OnTick is called on every tick (no-op for this strategy).
-func (h *Harami) OnTick(
-	_ tick.Tick,
-) (toOpen, toClose []broker.Order, toClosePositions []broker.Position) { //nolint:nonamedreturns // satisfy gocritic
-	return nil, nil, nil
-}
-
-// OnWarmUpCandle feeds an OHLC candle into the strategy indicators during warm-up.
-func (h *Harami) OnWarmUpCandle(closedCandle *ohlc.OHLC) {
-	h.feedIndicator(closedCandle)
 }
 
 // Score returns a continuous conviction in [-1.0, +1.0] based on the strength of the Harami pattern.
@@ -209,53 +110,4 @@ func (h *Harami) Score(closedCandles []*ohlc.OHLC) float64 {
 	}
 
 	return 0
-}
-
-// String returns a human-readable description of the strategy.
-func (h *Harami) String() string {
-	return fmt.Sprintf("%s: Target=%.2f StopLoss=%.2f", h.Name(), targetInPercent, stopLossInPercent)
-}
-
-func (h *Harami) feedIndicator(closedCandle *ohlc.OHLC) {
-	high := closedCandle.High
-
-	low := closedCandle.Low
-	h.sma.Insert(closedCandle)
-	h.previousLows.Insert(low)
-	h.previousHighs.Insert(high)
-}
-
-func (h *Harami) isBearishCandle(candle *ohlc.OHLC) bool {
-	return candle.Close < candle.Open
-}
-
-func (h *Harami) isBullishCandle(candle *ohlc.OHLC) bool {
-	return candle.Close > candle.Open
-}
-
-func (h *Harami) isHaramiLong(firstCandle, secondCandle *ohlc.OHLC) bool {
-	if h.isBearishCandle(firstCandle) && h.isBullishCandle(secondCandle) &&
-		secondCandle.High < firstCandle.Open &&
-		secondCandle.Low > firstCandle.Close {
-		return true
-	}
-
-	return false
-}
-
-func (h *Harami) prepareOrder(closedCandle *ohlc.OHLC, direction broker.BuyDirection, size float64) broker.Order {
-	var (
-		targetPrice   = helper.CalcTargetPriceByPercentage(closedCandle.Close, targetInPercent, direction)
-		stopLossPrice = helper.CalcStopLossPriceByPercentage(closedCandle.Close, stopLossInPercent, direction)
-	)
-
-	h.clog.Debug("Prepare new order",
-		"Direction", direction.String(),
-		"Time", closedCandle.End,
-		"Close", closedCandle.Close,
-		"Target", targetInPercent,
-		"StopLoss", stopLossPrice,
-	)
-
-	return broker.NewMarketOrder(direction, size, h.instrument, targetPrice, stopLossPrice)
 }

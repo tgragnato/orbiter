@@ -178,13 +178,6 @@ type YahooFXAdapter struct {
 	provider *YahooProvider
 }
 
-// NewYahooFXProvider returns an fx.Provider backed by the shared YahooProvider.
-// The caller supplies the HTTP client (usually with a 30 s timeout); nil uses the
-// provider's own default.
-func NewYahooFXProvider(client *http.Client) *YahooFXAdapter {
-	return &YahooFXAdapter{provider: NewYahooProvider(client)}
-}
-
 // NewYahooFXProviderWithProvider returns an fx.Provider backed by an existing YahooProvider instance.
 func NewYahooFXProviderWithProvider(provider *YahooProvider) *YahooFXAdapter {
 	if provider == nil {

@@ -19,61 +19,27 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package doji implements the DOJI candlestick pattern strategy.
+// Package doji scores the latest candle.
 package doji
 
 import (
-	"errors"
-	"fmt"
-	"log/slog"
 	"math"
 	"time"
 
-	"tgragnato.it/orbiter/pkg/broker"
 	"tgragnato.it/orbiter/pkg/ohlc"
 	"tgragnato.it/orbiter/pkg/strategy"
-	"tgragnato.it/orbiter/pkg/tick"
 )
 
-var (
-	// ErrUnknownDirection is returned when the direction is not recognized.
-	ErrUnknownDirection = errors.New("unknown direction")
-	// ErrNoPreviousCandle is returned when the previous candle is nil.
-	ErrNoPreviousCandle = errors.New("previousCandle is nil")
-)
-
-// Doji detects a DOJI candle (tiny body ≤ 0.025% change) and enters on the next
-// tick that breaks above the previous high or below the previous low by 2 pips.
-type Doji struct {
-	clog           *slog.Logger
-	instrument     string
-	previousCandle *ohlc.OHLC
-	openPositions  []broker.Position
-	openOrders     []broker.Order
-}
+// Doji scores the latest candle.
+type Doji struct{ previousCandle *ohlc.OHLC }
 
 const (
-	ohlcPeriod       = time.Minute * 60
-	decZero          = 0
-	targetInPercent  = 0.045
-	dec2Pip          = 0.0002
-	dojiThreshold    = 0.025
-	percentDivisor   = 100.0
-	defaultOrderSize = 1.00
+	ohlcPeriod    = time.Minute * 60
+	dojiThreshold = 0.025
 )
 
-// New creates a new Doji strategy instance for the given instrument.
-func New(instrument string) *Doji {
-	clog := slog.With("INSTRUMENT", instrument)
-
-	return &Doji{
-		clog:           clog,
-		instrument:     instrument,
-		previousCandle: nil,
-		openPositions:  nil,
-		openOrders:     nil,
-	}
-}
+// New creates a Doji scorer.
+func New(_ string) *Doji { return &Doji{previousCandle: nil} }
 
 // GetCandleDuration returns the candle duration for this strategy.
 func (d *Doji) GetCandleDuration() time.Duration {
@@ -90,56 +56,8 @@ func (d *Doji) Name() string {
 	return strategy.NameDOJI
 }
 
-// OnCandle records the latest closed candle for tick-level breakout detection.
-//
-func (d *Doji) OnCandle(closedCandles []*ohlc.OHLC) ([]broker.Order, []broker.Order, []broker.Position) {
-	d.previousCandle = closedCandles[len(closedCandles)-1]
-
-	return nil, nil, nil
-}
-
-// OnOrder updates the list of open orders.
-func (d *Doji) OnOrder(openOrders []broker.Order) {
-	d.openOrders = openOrders
-}
-
-// OnPosition updates the list of open positions.
-func (d *Doji) OnPosition(openPositions, _ []broker.Position) {
-	d.openPositions = openPositions
-}
-
-// OnTick fires entry orders when the current tick breaks a preceding DOJI candle's range.
-//
-func (d *Doji) OnTick(currentTick tick.Tick) ([]broker.Order, []broker.Order, []broker.Position) {
-	if len(d.openPositions) > 0 {
-		return nil, nil, nil
-	}
-
-	if !isDOJI(d.previousCandle) {
-		return nil, nil, nil
-	}
-
-	if currentTick.Bid > d.previousCandle.High+dec2Pip {
-		order, err := d.createOrder(currentTick, targetInPercent, broker.BuyDirectionLong, defaultOrderSize)
-		if err == nil {
-			return []broker.Order{order}, nil, nil
-		}
-
-		return nil, nil, nil
-	}
-
-	if currentTick.Ask < d.previousCandle.Low-dec2Pip {
-		order, err := d.createOrder(currentTick, targetInPercent, broker.BuyDirectionShort, defaultOrderSize)
-		if err == nil {
-			return []broker.Order{order}, nil, nil
-		}
-	}
-
-	return nil, nil, nil
-}
-
-// OnWarmUpCandle records the warm-up candle.
-func (d *Doji) OnWarmUpCandle(closedCandle *ohlc.OHLC) {
+// Update records the latest candle.
+func (d *Doji) Update(closedCandle *ohlc.OHLC) {
 	d.previousCandle = closedCandle
 }
 
@@ -151,7 +69,7 @@ func (d *Doji) Score(_ []*ohlc.OHLC) float64 {
 		return 0
 	}
 
-	// Check if the current tick/candle breaks the range.
+	// Check if the current candle breaks the range.
 	// Since Score is called on closed candles, we check the last closed candle.
 	lastCandle := d.previousCandle
 	if lastCandle == nil {
@@ -187,74 +105,6 @@ func (d *Doji) Score(_ []*ohlc.OHLC) float64 {
 	}
 
 	return score
-}
-
-// String returns an empty string.
-func (d *Doji) String() string {
-	return ""
-}
-
-func (d *Doji) calcStopLossPrice(direction broker.BuyDirection) (float64, error) {
-	if d.previousCandle == nil {
-		return decZero, ErrNoPreviousCandle
-	}
-
-	switch direction {
-	case broker.BuyDirectionLong:
-		return d.previousCandle.Low, nil
-	case broker.BuyDirectionShort:
-		return d.previousCandle.High, nil
-	default:
-		return decZero, ErrUnknownDirection
-	}
-}
-
-func (d *Doji) calcTargetPrice(
-	direction broker.BuyDirection, currentTick tick.Tick, perfMarginInPercentage float64,
-) (float64, error) {
-	switch direction {
-	case broker.BuyDirectionLong:
-		currentPrice := currentTick.Ask
-		percentFrom := currentPrice * perfMarginInPercentage / percentDivisor
-
-		return currentPrice + percentFrom, nil
-	case broker.BuyDirectionShort:
-		currentPrice := currentTick.Bid
-		percentFrom := currentPrice * perfMarginInPercentage / percentDivisor
-
-		return currentPrice - percentFrom, nil
-	default:
-		return decZero, ErrUnknownDirection
-	}
-}
-
-func (d *Doji) createOrder(
-	currentTick tick.Tick,
-	perfMargin float64,
-	direction broker.BuyDirection,
-	size float64,
-) (broker.Order, error) {
-	targetPrice, err := d.calcTargetPrice(direction, currentTick, perfMargin)
-	if err != nil {
-		return broker.Order{}, fmt.Errorf("calcTargetPrice() failed: %w", err)
-	}
-
-	stopLossPrice, err := d.calcStopLossPrice(direction)
-	if err != nil {
-		return broker.Order{}, fmt.Errorf("calcStopLossPrice() failed: %w", err)
-	}
-
-	d.clog.Debug("Creating new order",
-		"Direction", direction.String(),
-		"Time", currentTick.Datetime,
-		"Bid", currentTick.Bid,
-		"Ask", currentTick.Ask,
-		"PerfMargin", perfMargin,
-		"TargetPrice", targetPrice,
-		"StopLossPrice", stopLossPrice,
-	)
-
-	return broker.NewMarketOrder(direction, size, d.instrument, targetPrice, stopLossPrice), nil
 }
 
 func isDOJI(candle *ohlc.OHLC) bool {

@@ -22,8 +22,10 @@
 package stoch_test
 
 import (
+	"math"
 	"testing"
-	"time"
+
+	talib "github.com/markcheno/go-talib"
 
 	"tgragnato.it/orbiter/pkg/indicator/stoch"
 	"tgragnato.it/orbiter/pkg/ohlc"
@@ -37,14 +39,11 @@ func TestStoch_Value(t *testing.T) {
 	total := 0
 	prices := 0
 
-	now := time.Now()
-
 	for i := 1; i < 100; i++ {
-		bar := ohlc.New("test", now, time.Minute, false)
+		bar := &ohlc.OHLC{Open: float64(i), High: float64(i), Low: float64(i), Close: float64(i)}
 		total += i
 		prices++
 
-		bar.NewPrice(float64(i), bar.Start)
 		bar.ForceClose()
 		stoch20.Insert(bar)
 	}
@@ -71,14 +70,11 @@ func TestStoch_Value_Down(t *testing.T) {
 	total := 0
 	prices := 0
 
-	now := time.Now()
-
 	for i := 100; i > 0; i-- {
-		bar := ohlc.New("test", now, time.Minute, false)
+		bar := &ohlc.OHLC{Open: float64(i), High: float64(i), Low: float64(i), Close: float64(i)}
 		total += i
 		prices++
 
-		bar.NewPrice(float64(i), bar.Start)
 		bar.ForceClose()
 		stoch20.Insert(bar)
 	}
@@ -90,5 +86,43 @@ func TestStoch_Value_Down(t *testing.T) {
 
 	if stoch20Value[stoch.ValueK] != 0 {
 		t.Fatalf("expected %v, got %v", 0, stoch20Value[stoch.ValueK])
+	}
+}
+
+func TestStochMatchesTalibKAndD(t *testing.T) {
+	t.Parallel()
+
+	const fastK, fastD = 14, 3
+	indicator := stoch.New(fastK, fastD)
+	var highs, lows, closes []float64
+	different := false
+	for i := range 60 {
+		closePrice := 100 + float64(i%7-3)*2
+		bar := &ohlc.OHLC{Open: 100, High: 110, Low: 90, Close: closePrice}
+		bar.ForceClose()
+		indicator.Insert(bar)
+		highs = append(highs, bar.High)
+		lows = append(lows, bar.Low)
+		closes = append(closes, bar.Close)
+		if len(closes) > fastK*fastD {
+			highs, lows, closes = highs[1:], lows[1:], closes[1:]
+		}
+
+		wantK, wantD := talib.StochF(highs, lows, closes, fastK, fastD, talib.SMA)
+		got, err := indicator.Value()
+		if err != nil {
+			t.Fatalf("candle %d: Value() error: %v", i, err)
+		}
+		last := len(closes) - 1
+		if math.IsNaN(got[stoch.ValueK]) || math.IsNaN(got[stoch.ValueD]) ||
+			math.Abs(got[stoch.ValueK]-wantK[last]) > 1e-12 ||
+			math.Abs(got[stoch.ValueD]-wantD[last]) > 1e-12 {
+			t.Fatalf("candle %d: K/D = %v/%v, want %v/%v",
+				i, got[stoch.ValueK], got[stoch.ValueD], wantK[last], wantD[last])
+		}
+		different = different || math.Abs(wantK[last]-wantD[last]) > 1e-12
+	}
+	if !different {
+		t.Fatal("fixture never distinguishes %K from %D")
 	}
 }

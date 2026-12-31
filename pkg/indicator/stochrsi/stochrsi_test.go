@@ -23,8 +23,6 @@ package stochrsi_test
 
 import (
 	"testing"
-	"time"
-
 	"tgragnato.it/orbiter/pkg/indicator/stochrsi"
 	"tgragnato.it/orbiter/pkg/ohlc"
 )
@@ -37,14 +35,11 @@ func TestStochRSI_Value(t *testing.T) {
 	total := 0
 	prices := 0
 
-	now := time.Now()
-
 	for i := 1; i < 100; i++ {
-		bar := ohlc.New("test", now, time.Minute, false)
+		bar := &ohlc.OHLC{Open: float64(i), High: float64(i), Low: float64(i), Close: float64(i)}
 		total += i
 		prices++
 
-		bar.NewPrice(float64(i), bar.Start)
 		bar.ForceClose()
 		rsi20.Insert(bar)
 	}
@@ -71,14 +66,11 @@ func TestStochRSI_Value_Down(t *testing.T) {
 	total := 0
 	prices := 0
 
-	now := time.Now()
-
 	for i := 100; i > 0; i-- {
-		bar := ohlc.New("test", now, time.Minute, false)
+		bar := &ohlc.OHLC{Open: float64(i), High: float64(i), Low: float64(i), Close: float64(i)}
 		total += i
 		prices++
 
-		bar.NewPrice(float64(i), bar.Start)
 		bar.ForceClose()
 		rsi20.Insert(bar)
 	}

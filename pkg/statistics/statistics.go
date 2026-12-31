@@ -1,14 +1,12 @@
-// Package features converts raw price series into stationary inputs suitable
-// for decision-tree ensembles. Raw nominal prices are never fed to the model;
-// only transformed, scale-invariant values are.
-package features
+// Package statistics provides basic statistical calculations.
+package statistics
 
 import "math"
 
 // minSampleSize is the minimum number of values required to compute a standard deviation.
 const minSampleSize = 2
 
-// Mean returns the arithmetic mean of values.
+// Mean returns the arithmetic mean of values, or 0 when values is empty.
 func Mean(values []float64) float64 {
 	if len(values) == 0 {
 		return 0
@@ -23,7 +21,8 @@ func Mean(values []float64) float64 {
 	return sum / float64(len(values))
 }
 
-// StdDev returns the sample standard deviation of values given a pre-computed mean.
+// StdDev returns the population standard deviation given a pre-computed mean,
+// or 0 when fewer than two values are available.
 func StdDev(values []float64, mean float64) float64 {
 	if len(values) < minSampleSize {
 		return 0
