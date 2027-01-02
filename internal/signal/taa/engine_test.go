@@ -203,6 +203,92 @@ func TestEvaluateStoreError(t *testing.T) {
 	}
 }
 
+func TestEvaluateReplacesSnapshotAndMarksFailure(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeStore{holdings: []portfolio.Holding{{
+		Symbol: "A", Quantity: 1, MarketPrice: 100,
+		AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
+	}}}
+	conviction := &fakeConviction{v: 0.9}
+	dispatcher := signal.NewMemoryDispatcher()
+	engine := NewEngine(store, &NullPMCReader{}, conviction, nil, dispatcher, Config{})
+
+	evaluateRepeated(t, engine)
+	assertRepeatedSnapshot(t, dispatcher.Snapshot())
+
+	conviction.v = -1
+	evaluateOne(t, engine)
+	snapshot := assertSellSnapshot(t, dispatcher.Snapshot())
+
+	store.err = errors.New("db unavailable")
+	assertEvaluationFailure(t, engine)
+	assertFailedSnapshot(t, dispatcher.Snapshot(), snapshot)
+
+	store.err = nil
+	conviction.v = 0
+	evaluateOne(t, engine)
+	assertEmptySnapshot(t, dispatcher.Snapshot())
+}
+
+func evaluateRepeated(t *testing.T, engine *Engine) {
+	t.Helper()
+
+	for range 2 {
+		evaluateOne(t, engine)
+	}
+}
+
+func evaluateOne(t *testing.T, engine *Engine) {
+	t.Helper()
+
+	if err := engine.Evaluate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertRepeatedSnapshot(t *testing.T, snapshot signal.Snapshot) {
+	t.Helper()
+
+	if len(snapshot.Current) != 1 || len(snapshot.History) != 1 || snapshot.EvaluatedAt.IsZero() {
+		t.Fatalf("unexpected repeated snapshot: %+v", snapshot)
+	}
+}
+
+func assertSellSnapshot(t *testing.T, snapshot signal.Snapshot) signal.Snapshot {
+	t.Helper()
+
+	if len(snapshot.Current) != 1 || snapshot.Current[0].Type != signal.TypeSell || len(snapshot.History) != 2 {
+		t.Fatalf("changed signal not replaced: %+v", snapshot)
+	}
+
+	return snapshot
+}
+
+func assertEvaluationFailure(t *testing.T, engine *Engine) {
+	t.Helper()
+
+	if err := engine.Evaluate(context.Background()); err == nil {
+		t.Fatal("expected evaluation error")
+	}
+}
+
+func assertFailedSnapshot(t *testing.T, snapshot, previous signal.Snapshot) {
+	t.Helper()
+
+	if snapshot.Error == "" || !snapshot.EvaluatedAt.Equal(previous.EvaluatedAt) || len(snapshot.Current) != 1 {
+		t.Fatalf("failure did not retain and mark snapshot: %+v", snapshot)
+	}
+}
+
+func assertEmptySnapshot(t *testing.T, snapshot signal.Snapshot) {
+	t.Helper()
+
+	if len(snapshot.Current) != 0 || snapshot.Error != "" {
+		t.Fatalf("empty evaluation did not invalidate previous signal: %+v", snapshot)
+	}
+}
+
 func TestEvaluateCoreNoPMCSkipsFloor(t *testing.T) {
 	t.Parallel()
 
@@ -254,7 +340,6 @@ func TestAbsHelper(t *testing.T) {
 	}
 }
 
-//nolint:dupl // structurally similar test for a different filter condition
 func TestEvaluateSatellitePerOrderFeeCapNotAggregate(t *testing.T) {
 	t.Parallel()
 	// A: 100 units @ 200 EUR = 20 000 EUR → capped rate = 18.90/20 000 = 0.000945
@@ -298,79 +383,61 @@ func TestEvaluateSatellitePerOrderFeeCapNotAggregate(t *testing.T) {
 	}
 }
 
-//nolint:dupl // structurally similar test for a different filter condition
-func TestEvaluateSkipsTAADisabledHoldings(t *testing.T) {
+func TestEvaluateSkipsDisabledOrClosedHoldings(t *testing.T) {
 	t.Parallel()
 
-	// A has TAAEnabled=false → skipped; B has TAAEnabled=true → evaluated and signal emitted.
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID: 1, Symbol: "A", Quantity: 10, MarketPrice: 100,
-				PMC: 0, Currency: "", AllocationType: portfolio.AllocationSatellite, TAAEnabled: false,
+	tests := []struct {
+		name       string
+		holdings   []portfolio.Holding
+		wantSymbol string
+	}{
+		{
+			name: "TAA disabled",
+			holdings: []portfolio.Holding{
+				{
+					ID: 1, Symbol: "A", Quantity: 10, MarketPrice: 100,
+					AllocationType: portfolio.AllocationSatellite, TAAEnabled: false,
+				},
+				{
+					ID: 2, Symbol: "B", Quantity: 10, MarketPrice: 100,
+					AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
+				},
 			},
-			{
-				ID: 2, Symbol: "B", Quantity: 10, MarketPrice: 100,
-				PMC: 0, Currency: "", AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
-			},
+			wantSymbol: "B",
 		},
-		err: nil,
-	}
-	dispatch := &fakeDispatcher{dispatched: nil}
-
-	engine := NewEngine(store, &NullPMCReader{}, &fakeConviction{0.9}, nil, dispatch, Config{
-		TaxRate: 0.26, BrokerFeePercent: 0.001, MaxBrokerFee: 0, Buffer: 0.01, Currency: "",
-	})
-
-	err := engine.Evaluate(context.Background())
-	if err != nil {
-		t.Fatalf("Evaluate: %v", err)
-	}
-
-	if len(dispatch.dispatched) != 1 {
-		t.Errorf("expected 1 signal (only B with TAAEnabled=true), got %d", len(dispatch.dispatched))
-	}
-
-	if len(dispatch.dispatched) == 1 && dispatch.dispatched[0].Instrument != "B" {
-		t.Errorf("expected signal for B, got %q", dispatch.dispatched[0].Instrument)
-	}
-}
-
-//nolint:dupl // structurally similar test for a different filter condition
-func TestEvaluateSkipsZeroQtyHoldings(t *testing.T) {
-	t.Parallel()
-
-	// CLOSED has qty=0 → skipped; OPEN has qty=5 → evaluated and signal emitted.
-	store := &fakeStore{
-		holdings: []portfolio.Holding{
-			{
-				ID: 1, Symbol: "CLOSED", Quantity: 0, MarketPrice: 100,
-				PMC: 0, Currency: "", AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
+		{
+			name: "zero quantity",
+			holdings: []portfolio.Holding{
+				{
+					ID: 1, Symbol: "CLOSED", Quantity: 0, MarketPrice: 100,
+					AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
+				},
+				{
+					ID: 2, Symbol: "OPEN", Quantity: 5, MarketPrice: 100,
+					AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
+				},
 			},
-			{
-				ID: 2, Symbol: "OPEN", Quantity: 5, MarketPrice: 100,
-				PMC: 0, Currency: "", AllocationType: portfolio.AllocationSatellite, TAAEnabled: true,
-			},
+			wantSymbol: "OPEN",
 		},
-		err: nil,
-	}
-	dispatch := &fakeDispatcher{dispatched: nil}
-
-	engine := NewEngine(store, &NullPMCReader{}, &fakeConviction{0.9}, nil, dispatch, Config{
-		TaxRate: 0.26, BrokerFeePercent: 0.001, MaxBrokerFee: 0, Buffer: 0.01, Currency: "",
-	})
-
-	err := engine.Evaluate(context.Background())
-	if err != nil {
-		t.Fatalf("Evaluate: %v", err)
 	}
 
-	if len(dispatch.dispatched) != 1 {
-		t.Errorf("expected 1 signal (only OPEN passes), got %d", len(dispatch.dispatched))
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	if len(dispatch.dispatched) == 1 && dispatch.dispatched[0].Instrument != "OPEN" {
-		t.Errorf("expected signal for OPEN, got %q", dispatch.dispatched[0].Instrument)
+			store := &fakeStore{holdings: tt.holdings}
+			dispatch := &fakeDispatcher{}
+			engine := NewEngine(store, &NullPMCReader{}, &fakeConviction{0.9}, nil, dispatch, Config{
+				TaxRate: 0.26, BrokerFeePercent: 0.001, MaxBrokerFee: 0, Buffer: 0.01, Currency: "",
+			})
+
+			if err := engine.Evaluate(context.Background()); err != nil {
+				t.Fatalf("Evaluate: %v", err)
+			}
+			if len(dispatch.dispatched) != 1 || dispatch.dispatched[0].Instrument != tt.wantSymbol {
+				t.Fatalf("unexpected signals: %+v", dispatch.dispatched)
+			}
+		})
 	}
 }
 

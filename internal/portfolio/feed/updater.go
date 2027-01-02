@@ -72,6 +72,8 @@ type CashFlowRecorder interface {
 	BackfillTransactionFlows(ctx context.Context, portfolioID string, flows []analytics.TransactionFlow) error
 }
 
+type fxPair struct{ from, to string }
+
 // SplitPersister persists stock split events detected in candle data.
 // *portfolio.PostgresStore satisfies this interface.
 type SplitPersister interface {
@@ -590,7 +592,7 @@ func (u *Updater) backfillDividends(ctx context.Context) {
 // historical data on the very first startup.
 // Runs once asynchronously at startup.
 //
-//nolint:gocognit,cyclop,gocyclo,funlen // complex pipeline; extracting sub-steps would obscure the algorithm.
+//nolint:gocognit,cyclop,funlen // complex pipeline; extracting sub-steps would obscure the algorithm.
 func (u *Updater) backfillNAV(ctx context.Context) {
 	baseCurrency := u.getBaseCurrency()
 
@@ -686,53 +688,8 @@ func (u *Updater) backfillNAV(ctx context.Context) {
 	// Multi-currency: when an FX service is available, convert each symbol's
 	// prices to base currency before NAV aggregation. This keeps ComputeDailyNAVs
 	// currency-agnostic — it always sums values in a single unit.
-	//nolint:nestif // multi-currency FX sync and conversion are inherently nested; extracting would hurt readability.
-	if u.fxService != nil && baseCurrency != "" {
-		// Collect unique foreign-currency pairs to sync in one pass.
-		type fxPair struct{ from, to string }
-
-		toSync := make(map[fxPair]struct{})
-
-		for sym, currency := range symbolCurrency {
-			if currency != "" && currency != baseCurrency {
-				if _, hasData := priceMap[sym]; hasData {
-					toSync[fxPair{from: currency, to: baseCurrency}] = struct{}{}
-				}
-			}
-		}
-
-		for pair := range toSync {
-			if ctx.Err() != nil {
-				return
-			}
-
-			err := u.fxService.SyncRates(ctx, pair.from, pair.to, firstTxDate, today)
-			if err != nil {
-				slog.Warn("nav backfill: historical FX sync failed",
-					"from", pair.from, "to", pair.to, "error", err)
-			}
-		}
-
-		// Convert each price point in priceMap to base currency.
-		for sym, dayMap := range priceMap {
-			currency := symbolCurrency[sym]
-			if currency == "" || currency == baseCurrency {
-				continue
-			}
-
-			for calDay, price := range dayMap {
-				converted, err := u.fxService.Convert(ctx, price, currency, baseCurrency, calDay)
-				if err != nil {
-					// Degrade gracefully: leave the unconverted local-currency price.
-					slog.Debug("nav backfill: FX conversion skipped, using local price",
-						"symbol", sym, "date", calDay, "error", err)
-
-					continue
-				}
-
-				dayMap[calDay] = converted
-			}
-		}
+	if !convertNAVPrices(ctx, u.fxService, baseCurrency, symbolCurrency, priceMap, firstTxDate, today) {
+		return
 	}
 
 	// Reconstruct one NAV point per trading day in [firstTxDate, today).
@@ -775,6 +732,90 @@ func (u *Updater) backfillNAV(ctx context.Context) {
 		} else {
 			slog.Info("nav backfill: cash flows recorded", "portfolio", u.portfolioID, "count", len(flows))
 		}
+	}
+}
+
+func convertNAVPrices(
+	ctx context.Context,
+	service *fx.Service,
+	baseCurrency string,
+	symbolCurrency map[string]string,
+	priceMap map[string]map[time.Time]float64,
+	firstTxDate, today time.Time,
+) bool {
+	if service == nil || baseCurrency == "" {
+		return true
+	}
+
+	if !syncNAVRates(ctx, service, baseCurrency, symbolCurrency, priceMap, firstTxDate, today) {
+		return false
+	}
+
+	for symbol, dayMap := range priceMap {
+		currency := symbolCurrency[symbol]
+		if currency == "" || currency == baseCurrency {
+			continue
+		}
+
+		convertNAVSymbolPrices(ctx, service, symbol, currency, baseCurrency, dayMap)
+	}
+
+	return true
+}
+
+func syncNAVRates(
+	ctx context.Context,
+	service *fx.Service,
+	baseCurrency string,
+	symbolCurrency map[string]string,
+	priceMap map[string]map[time.Time]float64,
+	firstTxDate, today time.Time,
+) bool {
+	toSync := make(map[fxPair]struct{})
+
+	for symbol, currency := range symbolCurrency {
+		if currency == "" || currency == baseCurrency {
+			continue
+		}
+
+		if _, hasData := priceMap[symbol]; !hasData {
+			continue
+		}
+
+		toSync[fxPair{from: currency, to: baseCurrency}] = struct{}{}
+	}
+
+	for pair := range toSync {
+		if ctx.Err() != nil {
+			return false
+		}
+
+		err := service.SyncRates(ctx, pair.from, pair.to, firstTxDate, today)
+		if err != nil {
+			slog.Warn("nav backfill: historical FX sync failed",
+				"from", pair.from, "to", pair.to, "error", err)
+		}
+	}
+
+	return true
+}
+
+func convertNAVSymbolPrices(
+	ctx context.Context,
+	service *fx.Service,
+	symbol, currency, baseCurrency string,
+	dayMap map[time.Time]float64,
+) {
+	for calDay, price := range dayMap {
+		converted, err := service.Convert(ctx, price, currency, baseCurrency, calDay)
+		if err != nil {
+			slog.Debug("nav backfill: FX conversion skipped, using local price",
+				"symbol", symbol, "date", calDay, "error", err)
+
+			continue
+		}
+
+		dayMap[calDay] = converted
 	}
 }
 

@@ -33,6 +33,9 @@ func TestRunMigrationsSkipsAppliedVersion(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM schema_migrations WHERE version = $1`)).
 		WithArgs(1).
 		WillReturnRows(sqlmock.NewRows([]string{colCount}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM schema_migrations WHERE version = $1`)).
+		WithArgs(2).
+		WillReturnRows(sqlmock.NewRows([]string{colCount}).AddRow(1))
 
 	err = RunMigrations(context.Background(), sqlDB)
 	if err != nil {
@@ -103,6 +106,8 @@ func TestBootstrap(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
+	addCandleHistoryCoverageMigrationExpectations(mock)
+
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM app_settings`)).
 		WillReturnRows(sqlmock.NewRows([]string{colCount}).AddRow(0))
 
@@ -126,6 +131,18 @@ func TestBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sql expectations: %v", err)
 	}
+}
+
+func addCandleHistoryCoverageMigrationExpectations(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM schema_migrations WHERE version = $1`)).
+		WithArgs(candleHistoryCoverageMigrationVersion).
+		WillReturnRows(sqlmock.NewRows([]string{colCount}).AddRow(0))
+	mock.ExpectBegin()
+	mock.ExpectExec("CREATE TABLE IF NOT EXISTS candle_history_coverage").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`)).
+		WithArgs(candleHistoryCoverageMigrationVersion, "candle_history_coverage").
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
 }
 
 func addGetSettingExpectation(mock sqlmock.Sqlmock, key string, value []byte, now time.Time) {

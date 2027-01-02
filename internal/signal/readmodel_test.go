@@ -67,6 +67,9 @@ func TestReadModelWithNonQueueDispatcher(t *testing.T) {
 	if got := readModel.Drain(); got != nil {
 		t.Fatalf("Drain = %#v, want nil", got)
 	}
+	if got := readModel.Snapshot(); got.Error == "" {
+		t.Fatal("snapshot should report that it is unavailable")
+	}
 }
 
 type noopDispatcher struct{}

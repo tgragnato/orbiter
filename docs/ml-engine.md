@@ -1,6 +1,6 @@
 # ML Engine
 
-Orbiter embeds a pure-Go Random Forest that produces a **conviction score** in `[-1, +1]` for each active holding. The TAA engine reads this score when deciding whether the expected alpha from a satellite rebalance exceeds the friction gate (taxes + broker fees + buffer). A score near `+1` means the model expects strong positive return; near `-1` means the opposite.
+Orbiter embeds a separate pure-Go Random Forest for each forecast horizon. Each produces a **conviction score** in `[-1, +1]` per available instrument. The TAA friction gate uses the predicted gross return, not conviction, as its return estimate. A score near `+1` means the model expects a positive return; near `-1` means the opposite.
 
 No third-party ML library is used. All training, inference, and serialisation are implemented in `internal/ml`.
 
@@ -14,32 +14,32 @@ No third-party ML library is used. All training, inference, and serialisation ar
 feed.Updater (30 min)
   └─ Yahoo EOD candles → PostgreSQL market_price
 
-mlRunner (1h, or on Trigger())
-  └─ featurizer.ExtractMLSamples
-       ├─ 8 years of EOD candles per active holding (Yahoo, ~2016 bars)
-       ├─ indicators and candlestick features    (features 0–12)
-       ├─ streaming strategy scores via strategy.Strategy  (features 13–22)
-       ├─ incremental pkg/indicator/stoch + round (features 23–25)
-       ├─ relative strength vs portfolio benchmark + medium-term momentum (features 26–29)
-       ├─ primary trend regime: SMA50 / SMA200 distance + SMA50 slope (features 30–32)
-       ├─ volatility regime: normalised ATR(14/50) + σ20/σ60 ratio (features 33–35)
-       └─ 36-feature Sample vectors + 5-day log-return label
-  └─ ml.Engine.Start  (background goroutine)
-       └─ WalkForwardCV
-            ├─ fold 1: train Forest → test → Metrics (MSE, MAE, Sortino)
-            ├─ fold 2: ...
-            └─ fold N: ...
-       └─ MergeForests (all-fold ensemble) → TrainingResult
-            └─ Engine.Results channel → TUI Tab 2 (Signals)
+horizonRunner (daily training, or on Trigger())
+  └─ LoadHorizonHistory → persistent coverage + Yahoo EOD candles
+  └─ HorizonSamplesWithFXRates → base-currency labelled windows and current window
+  └─ TrainHorizon → two date-based validation folds → final forest + calibration
+  └─ per-horizon checkpoint
+TAA (hourly and after model updates)
+  └─ current horizon forecasts → atomic signal snapshot → TUI Tab 2
 ```
 
 ---
 
-## Feature vector (36 dimensions)
+## Runtime horizons and features
 
-Each `ml.Sample` carries a fixed 36-element `[featureCount]float64` array. All features are scale-invariant — raw prices are never fed to the model.
+The fixed horizons are 1w=5, 1m=21, 3m=63, 6m=126, 1y=252, 3y=756, 5y=1260, 10y=2520, 20y=5040 and 30y=7560 trading sessions. Each sample uses exactly that many candles and labels the log-return over the same number of subsequent sessions. The current unlabelled sample ends at the newest available price candle.
 
-The vector is split into six groups produced by different mechanisms inside `featurizer.samplesFromCandles`. Data loading for training and inference is in `internal/portfolio/featurizer/loader.go`; strategy-to-feature mappings and score divisors are registered in `internal/portfolio/featurizer/strategies.go`. Inference currently uses the last available labelled sample, whose feature vector is at least five bars behind the latest candle.
+The runtime requests historical data from 1900 onward. Successfully fetched ranges are recorded in PostgreSQL so unavailable older periods are not fetched repeatedly; recent data is refreshed separately. Failed requests and failed writes are not recorded as successful coverage. Adjusted history is refreshed when overlapping adjusted prices change. EOD bars are assumed to be final; exchange close times are not verified. Predictions using data older than seven calendar days or future-dated data are unavailable.
+
+Each `ml.Sample` carries a fixed 39-element array. The horizon pipeline selects only features calculable inside the requested window: one-bar return, candle body ratio, full-window return and volatility, plus the 5/20/60/120-bar returns, SMA distances, return z-score and volatility ratio when enough input bars exist. When FX data is available, it also includes the input-window log-return of the quotation currency against the configured portfolio base currency. `FitWithFeatures` samples only these indices. Full-window volatility uses the population standard deviation of within-window log-returns. No price or FX data before the requested window is used.
+
+When quotation currency differs from the portfolio base currency, each training label adds the FX log-return from the sample date through the label-end date to the instrument's local log-return. Candle dates use the latest prior FX rate, forward-filled only while it is at most seven calendar days old. Missing, invalid or stale FX endpoints exclude that training sample; an unavailable current-window rate makes the forecast unavailable. Identity-currency rates are 1. Checkpoint feature versions are specific to the base currency, and changing that setting invalidates in-memory models and requests retraining.
+
+The horizon pipeline accepts positive, finite closes outside the reported high–low range without changing the source prices. It still rejects invalid prices, an opening price outside the range, and inverted ranges. The candle body ratio is clipped to `[-1, +1]`; when high equals low, it is zero. Checkpoints created before this change are invalidated so models are retrained using the newly available histories.
+
+## Legacy feature reference
+
+The older `samplesFromCandles` and `loader.go` functions remain available for existing consumers and tests, but are not the runtime horizon pipeline. They populate indices 0–35 using the six groups below. Indices 36 and 37 are the horizon pipeline's full-window return and volatility.
 
 ### Group A — indicators and candlestick features (indices 0–12)
 
@@ -129,7 +129,7 @@ In swing trading the widest moves originate in volatility contraction phases, so
 
 `timeseries.VolatilityRatio` uses the population standard deviation (`statistics.StdDev`) of the trailing 20 and 60 one-day log-returns, and degrades to `0` when either window reaches before the series start or when `σ60` is zero (a perfectly flat series). `warmupBars` is 200, so both windows and the `ATR(50)` Wilder average are fully converged on the very first sample.
 
-**Label**: `log(close[i+5] / close[i])` — 5-day forward log-return (regression target), per `forwardDays` in the featurizer.
+**Legacy label**: `log(close[i+5] / close[i])` — 5-day forward log-return (regression target), per `forwardDays` in the legacy featurizer.
 
 ### Warm-up and lookahead guarantee
 
@@ -150,7 +150,7 @@ Cost of the 200-bar warm-up: ~1811 samples per symbol from the 8-year fetch wind
 
 ### Feature subsampling
 
-`m_try` is derived from the feature count rather than hard-coded: `ml.DefaultFeaturesPerSplit()` returns `round(sqrt(featureCount))` — Breiman's heuristic — so adding features rescales the candidate pool automatically. With `featureCount = 36` that is **6** candidate features per split. `WalkForwardConfig.FeaturesPerSplit` overrides it; a value of 0 falls back to the same default, and the value is clamped to `[1, featureCount]` at construction time.
+The legacy feature selection derives `m_try` from the full feature count. The horizon pipeline instead uses `round(sqrt(number of available features))` and restricts candidate selection to the indices computed for that horizon.
 
 ### Single price scale
 
@@ -186,7 +186,7 @@ Each tree is a standard CART regression tree:
 ### Forest (`internal/ml/forest.go`)
 
 - **Bootstrap aggregation (bagging)**: each tree is trained on a bootstrap resample of the full training set (sampling with replacement, same size).
-- **Feature subsampling**: each tree evaluates `round(sqrt(featureCount))` randomly selected candidate features at each split (6 of 36), chosen via a partial Fisher-Yates shuffle. Configurable via `WalkForwardConfig.FeaturesPerSplit`.
+- **Feature subsampling**: each horizon tree evaluates a randomly selected subset of the features available in its window, chosen via a partial Fisher-Yates shuffle.
 - **Reproducibility**: tree `i` uses LCG seed `i+1` (linear congruential generator), so the same sample set always produces the same forest.
 - **Inference**: prediction is the average across all trees.
 
@@ -198,89 +198,20 @@ The raw forest prediction is an expected log-return. It is converted to `[-1, +1
 conviction = tanh(rawPrediction / scale)
 ```
 
-`scale` is `sqrt(mean MSE across walk-forward folds)`, computed in `predictionScale()`. RMSE approximates the typical magnitude of predictions, keeping the tanh in a useful operating range. Defaults to `0.01` when no valid folds are available.
+`scale` is the population standard deviation of out-of-sample predictions across both validation folds. A non-finite or zero scale makes the horizon unavailable. The scale and feature version are stored in the checkpoint.
 
 ---
 
-## Walk-forward cross-validation (`internal/ml/walkforward.go`)
+## Horizon validation (`internal/ml/horizon_training.go`)
 
-To avoid lookahead bias, the model is validated with **purged walk-forward CV**:
+Samples retain their instrument, feature date and label-end date. Two chronological test folds are formed from distinct UTC dates across all instruments. Training samples must have labels ending strictly before the test starts. The first fold's test labels must end strictly before the second fold starts. Each fold requires at least 1,250 training samples and 60 test samples; the test windows cover 60 distinct dates before filtering. The production forest is then trained on the latest 1,250 available labelled samples.
 
-```
-samples:  [0 ................... TrainSize | Embargo | TestSize | TestSize | ...]
-fold 0:    train[0:1250]          gap[10]   test[1260:1320]
-fold 1:    train[60:1310]         gap[10]   test[1320:1380]
-...  (~9 folds from the 8-year EOD history window, ~2016 bars per symbol)
-```
+Each forest uses 50 trees, maximum depth 5 and a minimum of 10 samples to split a node. Validation records MSE and MAE; it does not annualise overlapping horizon returns as daily observations. Two folds and 1,250 samples are minimum availability checks, not proof of predictive quality or independent observations.
 
-Default parameters (set in `startup.go`):
+## Scheduling and persistence
 
-| Parameter | Value | Meaning |
-|-----------|-------|---------|
-| `TrainSize` | 1250 | Samples per training window (~5 years of EOD data); the 8-year fetch window (~2016 bars, minus the 200-bar warm-up) supports ~9 rolling folds per symbol |
-| `TestSize` | 60 | Samples in each test window |
-| `Embargo` | 10 | Samples dropped between train end and test start |
-| `LabelHorizon` | 5 | Forward bars used for the label; purge removes trailing samples whose labels bleed into the test window |
-| `FeaturesPerSplit` | `ml.DefaultFeaturesPerSplit()` = 6 | Candidate features evaluated at each split — `round(sqrt(36))` |
-| `NTrees` | 50 | Trees per forest per fold |
-| `MaxDepth` | 5 | Maximum tree depth |
-| `MinSamples` | 10 | Minimum samples per leaf |
+`horizonRunner` loads compatible per-horizon checkpoints, checks the training schedule hourly and normally retrains daily. Manual `Trigger()` requests immediate training; pause takes effect between horizons. Trained models are published as they become available, prompting a TAA evaluation. Hourly TAA evaluations independently refresh market data and replace the prior snapshot.
 
-The window slides forward by `TestSize` each fold. The embargo prevents label leakage when forward return horizons could overlap across the boundary.
+`ml_model_checkpoints` stores one active model per `HORIZON/<name>`, including the feature version and prediction scale in the gob payload. A mismatched version or invalid scale is rejected. Up to five inactive checkpoints are retained per name. The old `MAIN` checkpoint is not used for the horizon models.
 
-Per-fold metrics collected on the out-of-sample test window:
-
-- **MSE** — mean squared error between predicted and actual log-returns
-- **MAE** — mean absolute error
-- **Sortino** — annualised Sortino ratio of the simulated strategy: `sign(prediction) × actual_return`, assuming 252 trading days/year; downside deviation uses MAR = 0 so positive volatility is not penalised
-
-`MergeForests` combines all fold forests into a single ensemble by concatenating their trees, so predictions average across every fold. This avoids fold-selection bias that would arise from picking the single highest OOS Sortino ratio, which reflects noise in a short test window rather than robustness. `BestFold` is available for diagnostic logging only and is not used for live inference.
-
----
-
-## Engine state machine (`internal/ml/engine.go`)
-
-`ml.Engine` runs training in a background goroutine with four states:
-
-```
-Idle ──Start()──► Running ──Pause()──► Paused ──Resume()──► Running
-                      │                                         │
-                   Cancel()                                  Cancel()
-                      │                                         │
-                      └──────────────► Done ◄───────────────-───┘
-```
-
-State transitions use `atomic.Int32` so the TUI can poll `Status()` without locking. Between folds the loop drains the `ctrl` channel, allowing pause/resume/cancel without blocking mid-fold.
-
-Training logs are streamed through `Engine.Logs` (buffered channel, capacity 512). On overflow the oldest entry is dropped to make room for the newest — it behaves as a ring buffer.
-
-When training completes, the `TrainingResult` is sent on `Engine.Results` (capacity 1). If a stale result is already sitting there it is drained first so the new result is never dropped.
-
----
-
-## Scheduler (`internal/startup/mlrunner.go`)
-
-`mlRunner` wraps `ml.Engine` and adds scheduling logic:
-
-- **Automatic**: checks every hour whether 24 hours have elapsed since the last completed run. If yes, calls `featurizer.ExtractMLSamples` and starts training.
-- **Manual**: `Trigger()` bypasses the interval check and starts immediately (if the engine is idle/done).
-- **No-op on empty portfolio**: if `ExtractMLSamples` returns zero samples (e.g. no holdings with `Quantity > 0`), the run is skipped silently.
-- **Context-aware**: when the TUI exits, the parent context is cancelled, `mlRunner.run` calls `engine.Cancel()`, and the training goroutine stops at the next fold boundary.
-
-`mlRunner` implements two interfaces simultaneously:
-- `signals.MLEngine` — handed directly to the Signals tab (Tab 2) for status, pause/resume, and log streaming.
-- `taa.ConvictionProvider` — wired into the TAA engine in place of `ConstantConviction{}`. `Conviction(symbol)` reads from a `sync.Map` updated after each training run; returns `0` until the first run or checkpoint seed completes.
-
----
-
-## Persistence (`internal/ml/checkpoint.go`)
-
-Trained forests can be saved to and loaded from PostgreSQL via `ml.Checkpoint`:
-
-- Serialisation: `encoding/gob` via exported mirror structs (`forestData`, `treeData`, `nodeData`).
-- Table: `ml_model_checkpoints` — columns `model_name`, `metrics_json` (JSONB), `model_data` (bytea), `is_active`, `created_at`.
-- On save with `isActive = true`, all other rows for the same `model_name` are demoted first.
-- Retention: only the 5 most recent inactive checkpoints per model name are kept; older rows are pruned in the same transaction.
-- `LoadActive` returns the forest and its `created_at` timestamp, or `ErrNoActiveModel` when no active checkpoint exists.
-
-After each training run `mlRunner.applyResult` saves the merged ensemble to `ml_model_checkpoints` with `isActive = true` and recomputes per-symbol conviction scores via `featurizer.CurrentSamples`. On restart, `mlRunner.run` calls `initLastRunFromCheckpoint` synchronously before `maybeStart`: it queries the DB for the active checkpoint and initialises `lastRun` from its `created_at` timestamp so the 24-hour throttle survives restarts. If a checkpoint is found, `seedConvictionScores` is launched as a separate goroutine to fetch current feature vectors and populate conviction scores without blocking the training scheduler. If no checkpoint exists yet, both calls are no-ops and a fresh training run starts immediately.
+Missing instrument or FX data never becomes a zero conviction. A period is hidden when no instrument can be evaluated or when its available history no longer supports both validation folds. Held satellite NAVs are converted at the forecast market-data date; when a required conversion is missing or stale, allocation signals for that horizon are suppressed. These safeguards do not establish that a strategy is profitable.

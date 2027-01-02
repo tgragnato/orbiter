@@ -83,7 +83,7 @@ func (p *YahooProvider) fetchFXRates(
 	}
 
 	const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-		"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5.2 Safari/605.1.15"
+		"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15"
 	req.Header.Set("User-Agent", userAgent)
 
 	if p.apiKey != "" {

@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	signalsRefreshInterval = time.Hour
+	signalsRefreshInterval = time.Minute
 	signalMinHeight        = 3
 	signalHeaderRows       = 2
+	signalStaleAfter       = 2 * time.Hour
 	convictionHighMag      = 0.7
 	convictionMidMag       = 0.4
 	signalPctMultiplier    = 100.0
@@ -49,7 +50,16 @@ const (
 type signalsTickMsg time.Time
 
 type signalsMsg struct {
-	messages []innersignal.Message
+	snapshot innersignal.Snapshot
+}
+
+type signalRow struct {
+	period  string
+	message innersignal.Message
+	empty   bool
+	horizon bool
+	result  innersignal.HorizonRow
+	at      time.Time
 }
 
 // MLEngine is the subset of the background ML engine surface needed by the TUI.
@@ -69,12 +79,13 @@ type MLEngine interface {
 type SignalsTabModel struct {
 	readModel innersignal.ReadModel
 	mlEngine  MLEngine
-	messages  []innersignal.Message
+	rows      []signalRow
+	snapshot  innersignal.Snapshot
 	quit      bool
 
 	width  int
 	height int
-	offset int // rows scrolled up from the bottom; 0 = highest-conviction entries visible
+	offset int
 
 	styles signalStyles
 }
@@ -91,7 +102,8 @@ func NewSignalsTabModelWithML(readModel innersignal.ReadModel, mlEngine MLEngine
 	return SignalsTabModel{
 		readModel: readModel,
 		mlEngine:  mlEngine,
-		messages:  nil,
+		rows:      signalRows(emptyHorizonSnapshot(), time.Now().UTC()),
+		snapshot:  emptyHorizonSnapshot(),
 		quit:      false,
 		width:     0,
 		height:    0,
@@ -122,6 +134,7 @@ func (m SignalsTabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.offset = min(m.offset, m.maxOffset())
 
 		return m, nil
 
@@ -142,31 +155,32 @@ func (m SignalsTabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		// Scroll controls.
 		case "up", "k":
-			maxOff := max(0, len(m.messages)-m.visibleLines())
-			if m.offset < maxOff {
-				m.offset++
-			}
-		case keyDown, "j":
 			if m.offset > 0 {
 				m.offset--
 			}
+		case keyDown, "j":
+			maxOff := m.maxOffset()
+			if m.offset < maxOff {
+				m.offset++
+			}
 		case "g":
-			m.offset = max(0, len(m.messages)-m.visibleLines())
-		case "G":
 			m.offset = 0
+		case "G":
+			m.offset = m.maxOffset()
 		}
 
 	case signalsTickMsg:
 		return m, tea.Batch(signalsTickCmd(), m.refreshCmd())
 
 	case signalsMsg:
-		m.messages = msg.messages
-		// Sort by absolute conviction descending so highest-conviction signals appear first.
-		slices.SortStableFunc(m.messages, func(a, b innersignal.Message) int {
-			return cmp.Compare(math.Abs(b.Conviction), math.Abs(a.Conviction))
-		})
+		if msg.snapshot.Revision < m.snapshot.Revision {
+			return m, nil
+		}
+
+		m.snapshot = msg.snapshot
+		m.rows = signalRows(m.snapshot, time.Now().UTC())
 		// Clamp scroll offset after a refresh so it never exceeds the new range.
-		maxOff := max(0, len(m.messages)-m.visibleLines())
+		maxOff := m.maxOffset()
 		if m.offset > maxOff {
 			m.offset = maxOff
 		}
@@ -189,16 +203,32 @@ func (m SignalsTabModel) NavHint() string {
 
 	nav := "↑/↓ scroll · g top · G bottom"
 
-	if len(m.messages) > 0 {
-		total := len(m.messages)
-		end := total - m.offset
+	total, end := 0, 0
 
+	_, visibleEnd := m.visibleRange()
+	for i := range m.rows {
+		row := &m.rows[i]
+		if !row.empty {
+			total++
+
+			if i >= m.offset && i < visibleEnd {
+				end++
+			}
+		}
+	}
+
+	if total > 0 {
 		scrollHint := ""
-		if m.offset > 0 {
-			scrollHint = fmt.Sprintf(" ↑ %d more below", m.offset)
+		if m.offset > 0 && visibleEnd < len(m.rows) {
+			scrollHint = fmt.Sprintf(" ↓ %d more below", len(m.rows)-visibleEnd)
 		}
 
-		nav = fmt.Sprintf("%d/%d signals · %s%s", end, total, nav, scrollHint)
+		label := "signals"
+		if m.snapshot.MultiHorizon {
+			label = "results"
+		}
+
+		nav = fmt.Sprintf("%d/%d %s · %s%s", end, total, label, nav, scrollHint)
 	}
 
 	parts = append(parts, nav)
@@ -212,20 +242,14 @@ func (m SignalsTabModel) View() string {
 		return ""
 	}
 
-	if len(m.messages) == 0 {
-		return m.styles.empty.Render("No queued signals yet.")
-	}
+	start, end := m.visibleRange()
+	visibleRows := m.rows[start:end]
 
-	visible := m.visibleLines()
-	total := len(m.messages)
-	end := total - m.offset
-	start := max(end-visible, 0)
-	slice := m.messages[start:end]
+	return m.renderSignalTable(visibleRows)
+}
 
-	rows := make([][]string, len(slice))
-	for idx := range slice {
-		rows[idx] = signalTableRow(slice[idx])
-	}
+func (m SignalsTabModel) renderSignalTable(visibleRows []signalRow) string {
+	rows := signalTableRows(visibleRows)
 
 	headerStyle := m.styles.headerStyle
 	borderStyle := m.styles.borderStyle
@@ -238,44 +262,297 @@ func (m SignalsTabModel) View() string {
 		BorderHeader(true).
 		BorderColumn(true).
 		BorderStyle(borderStyle).
-		Headers("Time", "Type", "Instrument", "cv", "Allocation", "Δ EUR").
+		Headers("Period", "Time", "Type", "Instrument", "cv", "Allocation", "Δ").
 		Rows(rows...).
 		StyleFunc(func(row, col int) lipgloss.Style {
-			if row == lipglosstable.HeaderRow {
-				return headerStyle
-			}
-
-			if row >= len(slice) {
-				return lipgloss.NewStyle()
-			}
-
-			return signalCellStyle(slice[row], col)
+			return m.tableCellStyle(row, col, visibleRows, headerStyle)
 		})
 
 	if m.width > 0 {
 		tbl = tbl.Width(m.width)
 	}
 
-	return tbl.String()
+	return addPeriodSeparators(tbl.String(), visibleRows)
 }
 
-// visibleLines returns how many signal data rows fit on screen.
-// Two lines are reserved for the lipgloss table header + header-border separator.
+func addPeriodSeparators(rendered string, visibleRows []signalRow) string {
+	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
+	if len(lines) <= signalHeaderRows {
+		return rendered
+	}
+
+	tableLines := make([]string, 0, len(lines)+len(visibleRows))
+	tableLines = append(tableLines, lines[:signalHeaderRows]...)
+
+	for idx := range visibleRows {
+		row := &visibleRows[idx]
+		if idx > 0 && row.period != visibleRows[idx-1].period {
+			tableLines = append(tableLines, lines[signalHeaderRows-1])
+		}
+
+		lineIdx := idx + signalHeaderRows
+		if lineIdx < len(lines) {
+			tableLines = append(tableLines, lines[lineIdx])
+		}
+	}
+
+	output := strings.Join(tableLines, "\n")
+	if strings.HasSuffix(rendered, "\n") {
+		output += "\n"
+	}
+
+	return output
+}
+
+func (m SignalsTabModel) tableCellStyle(
+	row, col int,
+	visibleRows []signalRow,
+	headerStyle lipgloss.Style,
+) lipgloss.Style {
+	if row == lipglosstable.HeaderRow || col == 0 {
+		return headerStyle
+	}
+
+	if row >= len(visibleRows) {
+		return lipgloss.NewStyle()
+	}
+
+	current := &visibleRows[row]
+	switch {
+	case current.empty:
+		return m.styles.empty
+	case current.horizon && !current.result.HasSignal:
+		if col == signalColCV+1 && current.result.Available {
+			return signalConvictionStyle(current.result.Conviction)
+		}
+
+		return m.styles.empty
+	default:
+		return signalCellStyle(current.message, col-1)
+	}
+}
+
+func signalTableRows(visibleRows []signalRow) [][]string {
+	rows := make([][]string, len(visibleRows))
+	for idx := range visibleRows {
+		rows[idx] = signalTableRowData(&visibleRows[idx])
+	}
+
+	return rows
+}
+
+func signalTableRowData(row *signalRow) []string {
+	switch {
+	case row.empty:
+		return []string{row.period, "No signals", "", "", "", "", ""}
+	case row.horizon && !row.result.HasSignal:
+		score := "—"
+		if row.result.Available {
+			score = fmt.Sprintf("%+.2f", row.result.Conviction)
+		}
+
+		return []string{
+			row.period, row.at.Format("2006-01-02 15:04:05"), row.result.Status,
+			row.result.Instrument, score, "—", "—",
+		}
+	default:
+		return append([]string{row.period}, signalTableRow(row.message)...)
+	}
+}
+
 func (m SignalsTabModel) visibleLines() int {
 	if m.height < signalMinHeight {
 		return 1
 	}
 
-	return m.height - signalHeaderRows
+	return max(1, m.height-signalHeaderRows)
+}
+
+func (m SignalsTabModel) visibleRange() (int, int) {
+	start := min(m.offset, len(m.rows))
+
+	return start, m.visibleEnd(start)
+}
+
+func (m SignalsTabModel) visibleEnd(start int) int {
+	end, used := start, 0
+	for end < len(m.rows) {
+		lines := 1
+		if end > start && m.rows[end].period != m.rows[end-1].period {
+			lines++
+		}
+
+		if used+lines > m.visibleLines() {
+			break
+		}
+
+		used += lines
+		end++
+	}
+
+	if end == start && start < len(m.rows) {
+		return start + 1
+	}
+
+	return end
+}
+
+func (m SignalsTabModel) maxOffset() int {
+	for start := range m.rows {
+		if m.visibleEnd(start) == len(m.rows) {
+			return start
+		}
+	}
+
+	return 0
 }
 
 func (m SignalsTabModel) refreshCmd() tea.Cmd {
 	if m.readModel == nil {
-		return func() tea.Msg { return signalsMsg{messages: nil} }
+		return func() tea.Msg { return signalsMsg{snapshot: emptyHorizonSnapshot()} }
 	}
 
 	return func() tea.Msg {
-		return signalsMsg{messages: m.readModel.Pending()}
+		snapshot := m.readModel.Snapshot()
+
+		return signalsMsg{snapshot: snapshot}
+	}
+}
+
+func signalRows(snapshot innersignal.Snapshot, now time.Time) []signalRow {
+	if snapshot.MultiHorizon {
+		return horizonSignalRows(snapshot, now)
+	}
+
+	rows := currentSignalRows(snapshot, now)
+
+	return append(rows, historySignalRows(sortedMessages(snapshot.History), now)...)
+}
+
+func currentSignalRows(snapshot innersignal.Snapshot, now time.Time) []signalRow {
+	label := "Current"
+
+	switch {
+	case snapshot.Error != "":
+		label = "Current (error)"
+	case !snapshot.EvaluatedAt.IsZero() && now.Sub(snapshot.EvaluatedAt) > signalStaleAfter:
+		label = "Current (stale)"
+	}
+
+	return signalSectionRows(label, sortedMessages(snapshot.Current))
+}
+
+func historySignalRows(history []innersignal.Message, now time.Time) []signalRow {
+	windows := []struct {
+		label    string
+		duration time.Duration
+	}{
+		{"History 24h", 24 * time.Hour},
+		{"History 7d", 7 * 24 * time.Hour},
+		{"History 30d", 30 * 24 * time.Hour},
+	}
+
+	rows := make([]signalRow, 0, len(history)*len(windows)+len(windows))
+
+	for _, window := range windows {
+		cutoff := now.Add(-window.duration)
+
+		var messages []innersignal.Message
+
+		for i := range history {
+			message := &history[i]
+			if !message.CreatedAt.Before(cutoff) && !message.CreatedAt.After(now) {
+				messages = append(messages, *message)
+			}
+		}
+
+		rows = append(rows, signalSectionRows(window.label, messages)...)
+	}
+
+	return rows
+}
+
+func sortedMessages(messages []innersignal.Message) []innersignal.Message {
+	result := append([]innersignal.Message(nil), messages...)
+	slices.SortStableFunc(result, func(a, b innersignal.Message) int {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a.Instrument, b.Instrument)
+	})
+
+	return result
+}
+
+func signalSectionRows(period string, messages []innersignal.Message) []signalRow {
+	if len(messages) == 0 {
+		return []signalRow{emptySignalRow(period)}
+	}
+
+	rows := make([]signalRow, 0, len(messages))
+	for i := range messages {
+		rows = append(rows, newSignalRow(period, messages[i], false, false, emptyHorizonRow(), time.Time{}))
+	}
+
+	return rows
+}
+
+func horizonSignalRows(snapshot innersignal.Snapshot, now time.Time) []signalRow {
+	suffix := ""
+	if snapshot.Error != "" {
+		suffix = " (error)"
+	} else if !snapshot.EvaluatedAt.IsZero() && now.Sub(snapshot.EvaluatedAt) > signalStaleAfter {
+		suffix = " (stale)"
+	}
+
+	var rows []signalRow
+	for i := range snapshot.Current {
+		rows = append(rows, newSignalRow("Core"+suffix, snapshot.Current[i], false, false, emptyHorizonRow(), time.Time{}))
+	}
+
+	for _, horizon := range snapshot.Horizons {
+		for i := range horizon.Rows {
+			result := &horizon.Rows[i]
+			rows = append(rows, newSignalRow(horizon.Name+suffix, result.Signal, false, true, *result, snapshot.EvaluatedAt))
+		}
+	}
+
+	if len(rows) == 0 {
+		rows = append(rows, emptySignalRow(strings.TrimSpace(suffix)))
+	}
+
+	return rows
+}
+
+func emptySignalRow(period string) signalRow {
+	var message innersignal.Message
+
+	return newSignalRow(period, message, true, false, emptyHorizonRow(), time.Time{})
+}
+
+func emptyHorizonRow() innersignal.HorizonRow {
+	var result innersignal.HorizonRow
+
+	return result
+}
+
+func newSignalRow(
+	period string,
+	message innersignal.Message,
+	empty, horizon bool,
+	result innersignal.HorizonRow,
+	at time.Time,
+) signalRow {
+	return signalRow{
+		period: period, message: message, empty: empty, horizon: horizon, result: result, at: at,
+	}
+}
+
+func emptyHorizonSnapshot() innersignal.Snapshot {
+	return innersignal.Snapshot{
+		Current: nil, History: nil, Horizons: nil, MultiHorizon: true,
+		EvaluatedAt: time.Time{}, Error: "", Revision: 0,
 	}
 }
 

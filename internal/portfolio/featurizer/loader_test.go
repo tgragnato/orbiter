@@ -319,7 +319,7 @@ func TestExtractMLSamplesFeatureCount(t *testing.T) {
 		t.Fatalf("expected samples, got err=%v len=%d", err, len(samples))
 	}
 
-	const wantFeatures = 36 // featureCount in internal/ml/sample.go
+	const wantFeatures = 39 // featureCount in internal/ml/sample.go
 
 	if len(samples[0].Features) != wantFeatures {
 		t.Fatalf("feature count = %d, want %d", len(samples[0].Features), wantFeatures)

@@ -15,6 +15,9 @@ type fakeSignalReadModel struct {
 
 func (f fakeSignalReadModel) Pending() []signal.Message { return f.messages }
 func (f fakeSignalReadModel) Drain() []signal.Message   { return f.messages }
+func (f fakeSignalReadModel) Snapshot() signal.Snapshot {
+	return signal.Snapshot{Current: f.messages, History: f.messages}
+}
 
 // newTestRoot is a test helper to avoid repeating the long NewRootModelWithMetrics signature.
 func newTestRoot() RootModel {
@@ -22,6 +25,21 @@ func newTestRoot() RootModel {
 		&fakeHoldingsStore{}, fakeSignalReadModel{}, defaultPortfolioID,
 		nil, nil, nil, nil, nil, "",
 	)
+}
+
+func TestRootModelRefreshesSignalsOffscreen(t *testing.T) {
+	t.Parallel()
+
+	model := newTestRoot()
+	snapshot := signal.Snapshot{
+		Revision: 1,
+		Current:  []signal.Message{{Instrument: "A"}},
+	}
+	updated, _ := model.Update(signalsMsg{snapshot: snapshot})
+	model = updated.(RootModel)
+	if len(model.signalsTab.snapshot.Current) != 1 || model.signalsTab.snapshot.Current[0].Instrument != "A" {
+		t.Fatalf("offscreen signals not refreshed: %+v", model.signalsTab.snapshot.Current)
+	}
 }
 
 func TestRootModelInit(t *testing.T) {
@@ -249,10 +267,10 @@ func TestRootModelSignalsTabMessageRouting(t *testing.T) {
 	model = updated.(RootModel)
 
 	// Route a signalsMsg through the root model
-	updated, _ = model.Update(signalsMsg{messages: model.signalsTab.readModel.Pending()})
+	updated, _ = model.Update(signalsMsg{snapshot: model.signalsTab.readModel.Snapshot()})
 	model = updated.(RootModel)
 
-	if len(model.signalsTab.messages) != 1 {
-		t.Fatalf("signals messages = %d, want 1", len(model.signalsTab.messages))
+	if len(model.signalsTab.snapshot.Current) != 1 {
+		t.Fatalf("signals messages = %d, want 1", len(model.signalsTab.snapshot.Current))
 	}
 }

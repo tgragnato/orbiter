@@ -315,12 +315,12 @@ func (d *RSI) Score(_ []*ohlc.OHLC) float64 {
 
 ### Dispatcher / ReadModel Separation
 
-Producers such as the TAA engine call `Dispatcher.Dispatch(msg)`. Consumers (TUI) read via `ReadModel.Pending()`. They share a `MemoryDispatcher` through the `signal.Runtime` struct. Scoring strategies do not dispatch signals.
+The TAA engine publishes each completed evaluation atomically to the shared `MemoryDispatcher`. The TUI reads current per-horizon results through `ReadModel.Snapshot()`; the prior results are replaced on each successful evaluation. Failed evaluations leave the previous snapshot marked as an error. Scoring strategies do not dispatch signals.
 
 ```
 signal.Runtime
-  └─ MemoryDispatcher  ←  TAA engine (write)
-  └─ ReadModel         →  TUI Tab 2 (read, non-blocking)
+  └─ MemoryDispatcher  ←  TAA engine (evaluation snapshot)
+  └─ ReadModel         →  TUI Tab 2 (per-horizon snapshot)
 ```
 
 ### Signal Types
@@ -352,7 +352,7 @@ If PMC data is unavailable for a symbol, skip the floor check silently (do not b
 
 ### Satellite Friction Gate
 
-Only emit `REBALANCE` for a Satellite holding when the expected alpha exceeds the combined transaction cost:
+For horizon-driven signals, compare the magnitude of the predicted gross geometric return, `abs(expm1(predicted log-return))`, with the configured friction threshold. Conviction is a normalised score, not a return and must not be used as a percentage:
 
 ```
 friction = effectiveFeeRate × (1 + TaxRate) + Buffer
@@ -365,6 +365,8 @@ effectiveFeeRate = min(BrokerFeePercent, MaxBrokerFee / positionValue)
 ```
 
 The fee cap (currently €18.90 at 0.19%) reduces friction for large positions. Use `Quantity × MarketPrice` as position value; fall back to the uncapped `BrokerFeePercent` when quantity is zero.
+
+Suppress portfolio-level allocation signals if any held satellite lacks a forecast, valid price or a usable base-currency conversion at its forecast market-data date. Convert satellite NAVs and fee-cap position values to the portfolio base currency before calculating weights, deltas and friction. Suppress the whole proposed rebalance when a required leg fails the friction gate, rather than publishing an incomplete set of target weights. Watchlist entries are long-only and require a positive forecast. These estimates do not guarantee net profitability.
 
 Default production config:
 
@@ -402,14 +404,7 @@ Features are computed in `internal/portfolio/featurizer`. Use population standar
 
 ### Walk-Forward Cross-Validation
 
-Training uses purged walk-forward CV to prevent temporal leakage:
-
-```
-[──── train ────][embargo][── test ──][───── future (unseen) ─────]
-  T samples        E        S              slide by S each fold
-```
-
-The embargo gap prevents the model from learning on data whose labels overlap with training labels through lookahead. `Embargo` must be ≥ the maximum prediction horizon.
+The runtime uses two date-based folds across all instruments. A training label must end strictly before the test period begins; labels in the first test fold must end strictly before the second fold begins. A horizon requires at least 1,250 training samples and 60 test samples in each fold. Overlapping returns are not independent observations, so these checks alone do not establish predictive quality.
 
 ### Conviction Score
 
@@ -423,7 +418,7 @@ conviction := math.Tanh(forest.Predict(features) / predictionScale)
 
 ### Checkpoint Store
 
-Persist trained forests to PostgreSQL (`ml_model_checkpoints`) using gob serialisation to BYTEA. Keep at most 5 intermediate checkpoints per model name (prune oldest). The currently active model is marked with `is_active = true`; demote all others before promoting a new one. Use exported mirror types (`nodeData`, `treeData`, `forestData`) for gob compatibility — gob cannot encode unexported fields.
+Persist trained forests to PostgreSQL (`ml_model_checkpoints`) using gob serialisation to BYTEA. Checkpoints are identified per horizon and must include the feature version and prediction scale. Keep at most 5 intermediate checkpoints per model name (prune oldest). The currently active model is marked with `is_active = true`; demote all others before promoting a new one. Use exported mirror types (`nodeData`, `treeData`, `forestData`) for gob compatibility — gob cannot encode unexported fields.
 
 ---
 
@@ -445,7 +440,6 @@ type MLEngine interface {
     Pause()
     Resume()
     Trigger()            // request immediate run, bypasses 24-hour interval
-    LogsChan() chan string
 }
 ```
 
@@ -457,14 +451,14 @@ type MLEngine interface {
 |---|---|
 | `p` | Pause training if running; resume if paused |
 | `r` | Trigger a new training run (no-op if already running) |
-| `up` / `k` | Scroll signal list up (older entries) |
-| `down` / `j` | Scroll signal list down (newer entries) |
-| `g` | Jump to oldest signal |
-| `G` | Jump to most recent signal |
+| `up` / `k` | Scroll up through the horizon rows |
+| `down` / `j` | Scroll down through the horizon rows |
+| `g` | Jump to the top of the table |
+| `G` | Jump to the bottom of the table |
 
 ### ML Training Logs
 
-`ml.Engine` streams training progress through `Engine.Logs`, a buffered channel with capacity 512. When the channel is full, the engine drains the oldest entry before pushing the new one — ring semantics are enforced inside the engine, not in the TUI layer. ML logs are routed from the root model to **Tab 4 (Logs)**, not to Tab 2.
+The horizon runner reports training progress and failures via `slog`, routed to **Tab 4 (Logs)**.
 
 ---
 
@@ -519,8 +513,9 @@ Current versions:
 | Version | Name |
 |---|---|
 | 1 | `initial_schema` |
+| 2 | `candle_history_coverage` |
 
-Migration 1 creates the complete schema in a single block: `app_settings`, `holdings`, `dividend_income_records`, `ml_model_checkpoints`, `transactions`, `cash_flows`, `nav_snapshots`, `stock_splits`, `fx_rates`, `watchlist`, `eod_candles`. The next migration must use version **2**.
+Migration 1 creates the initial schema. Migration 2 records which historical candle ranges were successfully requested. The next migration must use version **3**.
 
 ### Tests
 

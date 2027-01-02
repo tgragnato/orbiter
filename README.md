@@ -5,7 +5,7 @@ A Go application for managing a Core-Satellite portfolio workflow with PostgreSQ
 This repository has been refactored away from direct broker automation into a keyboard-driven portfolio and signal workstation:
 
 - Tab 1: Unified holdings management (Core + Satellite in one table)
-- Tab 2: Non-blocking TAA signal queue viewer with ML confidence scores
+- Tab 2: Non-blocking TAA signals and ML forecasts across multiple horizons
 - Tab 3: Live settings editor backed by PostgreSQL
 - Tab 4: Structured log viewer (slog stream)
 - Tab 5: Transaction ledger with add/edit support
@@ -22,7 +22,7 @@ The runtime architecture is:
 2. Run schema migrations and bootstrap settings from the database.
 3. Launch a Bubble Tea root model composed of six tabs:
    1. Holdings — unified Core + Satellite view
-   2. Signals — TAA signal queue with ML confidence scores
+   2. Signals — current TAA results and ML conviction scores by forecast horizon
    3. Settings — live PostgreSQL-backed configuration editor
    4. Logs — structured slog stream
    5. Transactions — ledger with add/edit support
@@ -70,10 +70,10 @@ Settings seeded and validated include:
 
 ### Signals TUI (Tab 2)
 
-- Non-blocking TAA signal queue display
-- Polls queued signal read model without blocking the rest of the UI
-- Shows ML confidence scores from the random forest engine
-- Designed for manual rebalance execution workflows
+- Shows current results for every available forecast horizon together in one table
+- Shows unavailable instruments explicitly and marks overdue evaluations as stale and failed evaluations as errors
+- Replaces the previous results atomically on every evaluation; no signal history is displayed
+- Conviction is a score in `[-1,+1]`, not a probability or percentage return; execution remains manual
 
 ### Settings TUI (Tab 3)
 
@@ -101,10 +101,11 @@ Settings seeded and validated include:
 
 ### ML Engine
 
-- Random forest regressor trained on 36-feature EOD sample vectors
-- Features in six groups: indicators and candlestick features (0–12), streaming `strategy.Strategy` conviction scores (13–22), incremental `pkg/indicator` outputs (23–25), relative strength vs the portfolio benchmark plus medium-term momentum (26–29), the primary trend regime from SMA50/SMA200 distance and SMA50 slope (30–32), and the volatility regime from normalised ATR and the σ20/σ60 compression ratio (33–35)
-- Walk-forward cross-validation with configurable train/test/embargo windows; all folds merged into a single ensemble via `MergeForests`
-- 24-hour auto-scheduling; best forest persisted to PostgreSQL and conviction scores seeded on restart
+- Separate random forests for 1w, 1m, 3m, 6m, 1y, 3y, 5y, 10y, 20y and 30y, using the same number of input and forecast sessions
+- Historical samples use only features available in the selected input window; inference uses the newest available market candle
+- Two date-based validation folds purge labels that cross into the test period; the final model uses the latest available labelled samples
+- Historical request coverage and versioned, calibrated model checkpoints persist in PostgreSQL; recent candles are refreshed separately
+- Data older than seven calendar days is not used for a current forecast, and unavailable or untrainable horizons are hidden
 
 ### Backup and Restore
 
@@ -142,15 +143,13 @@ main.go
             │
             ├─ portfolio.NewPostgresStore  (HoldingsStore + TransactionStore + PriceStore)
             │
-            ├─ [goroutine] mlRunner  (1h auto-schedule)
-            │    ├─ featurizer.ExtractMLSamples  ──► portfolio store + Yahoo data
-            │    │    ├─ indicators and candlestick features (features 0–12)
-            │    │    └─ strategy.Strategy scores  (features 13–22)
-            │    └─ ml.Engine  (Random Forest, WalkForward CV)
+            ├─ [goroutine] horizonRunner  (daily training, on-demand refresh)
+            │    ├─ persistent historical coverage + Yahoo EOD and FX data
+            │    └─ one base-currency validated random forest per forecast horizon
             │
             ├─ [goroutine] taa.Engine  (1h ticker)
             │    ├─ reads holdings from store
-            │    ├─ applies conviction + PMC reader
+            │    ├─ applies conviction + PMC reader + base-currency satellite valuation
             │    └─ dispatches signals ──► signal.Dispatcher
             │
             ├─ [goroutine] feed.Updater  (30 min ticker)

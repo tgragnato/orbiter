@@ -5,15 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-const hoursPerDay = 24
+const (
+	hoursPerDay    = 24
+	historyGapDays = 7
+	historyGap     = historyGapDays * hoursPerDay * time.Hour
+)
 
-// ErrNoRateAvailable is returned when no exchange rate can be found for a pair on a given date.
-var ErrNoRateAvailable = errors.New("fx: no rate available")
+var (
+	// ErrNoRateAvailable is returned when no exchange rate can be found for a pair on a given date.
+	ErrNoRateAvailable        = errors.New("fx: no rate available")
+	errInvalidHistoricalRates = errors.New("fx: historical rates: invalid pair or date range")
+	errInvalidCurrencyPair    = errors.New("fx: historical rate: invalid currency pair")
+	errInvalidRateDate        = errors.New("fx: historical rate: invalid date or maximum age")
+)
 
 // cacheKey uniquely identifies a (base, quote, UTC-day) tuple.
 type cacheKey struct {
@@ -109,6 +120,230 @@ func (s *Service) SyncRates(ctx context.Context, base, quote string, from, until
 	s.mu.Unlock()
 
 	return nil
+}
+
+// HistoricalRates returns stored rates for a pair, fetching missing range
+// boundaries from the provider and persisting any newly available data.
+func (s *Service) HistoricalRates(
+	ctx context.Context, base, quote string, from, until time.Time,
+) ([]Rate, error) {
+	base = strings.ToUpper(strings.TrimSpace(base))
+
+	quote = strings.ToUpper(strings.TrimSpace(quote))
+	if base == "" || quote == "" || from.IsZero() || until.Before(from) {
+		return nil, errInvalidHistoricalRates
+	}
+
+	if base == quote {
+		return []Rate{{BaseCurrency: base, QuoteCurrency: quote, Date: from.UTC(), Rate: 1}}, nil
+	}
+
+	fromDay := from.UTC().Truncate(hoursPerDay * time.Hour)
+	untilDay := until.UTC().Truncate(hoursPerDay * time.Hour)
+
+	stored, err := s.store.GetRates(ctx, base, quote, fromDay, untilDay)
+	if err != nil {
+		return nil, fmt.Errorf("fx: historical rates: read stored data: %w", err)
+	}
+
+	fetchFrom, needsFetch := historicalFetchRange(stored, fromDay, untilDay)
+	if needsFetch {
+		stored, err = s.fetchHistoricalRates(ctx, base, quote, fetchFrom, untilDay, fromDay, stored)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(stored) == 0 {
+		return nil, fmt.Errorf("fx: no historical rates for %s/%s: %w", base, quote, ErrNoRateAvailable)
+	}
+
+	return stored, nil
+}
+
+func historicalFetchRange(stored []Rate, from, until time.Time) (time.Time, bool) {
+	if len(stored) == 0 {
+		return from, true
+	}
+
+	firstDay := stored[0].Date.UTC().Truncate(hoursPerDay * time.Hour)
+	lastDay := stored[len(stored)-1].Date.UTC().Truncate(hoursPerDay * time.Hour)
+	needsOlder := firstDay.Sub(from) > historyGap
+	needsRecent := until.Sub(lastDay) > historyGap
+	needsFetch := needsOlder || needsRecent || hasRateGap(stored, historyGap)
+
+	fetchFrom := from
+	if !needsOlder && needsRecent {
+		fetchFrom = maxRateDate(from, lastDay.AddDate(0, 0, -historyGapDays))
+	}
+
+	return fetchFrom, needsFetch
+}
+
+// HistoricalRate returns the latest rate at or before date if it is no older
+// than maxAge. It supports inverse pairs when the requested direction is unavailable.
+func (s *Service) HistoricalRate(
+	ctx context.Context, base, quote string, date time.Time, maxAge time.Duration,
+) (float64, error) {
+	base = strings.ToUpper(strings.TrimSpace(base))
+
+	quote = strings.ToUpper(strings.TrimSpace(quote))
+	if base == "" || quote == "" {
+		return 0, errInvalidCurrencyPair
+	}
+
+	if base == quote {
+		return 1, nil
+	}
+
+	if date.IsZero() || maxAge <= 0 {
+		return 0, errInvalidRateDate
+	}
+
+	rate, err := s.historicalRate(ctx, base, quote, date, maxAge)
+	if err == nil {
+		return rate, nil
+	}
+
+	if !errors.Is(err, ErrNoRateAvailable) {
+		return 0, err
+	}
+
+	inverse, inverseErr := s.historicalRate(ctx, quote, base, date, maxAge)
+	if inverseErr != nil {
+		return 0, fmt.Errorf(
+			"fx: historical rate %s/%s: direct lookup: %w; inverse lookup: %w", base, quote, err, inverseErr,
+		)
+	}
+
+	return 1 / inverse, nil
+}
+
+func (s *Service) historicalRate(
+	ctx context.Context, base, quote string, date time.Time, maxAge time.Duration,
+) (float64, error) {
+	day := date.UTC().Truncate(hoursPerDay * time.Hour)
+
+	rates, err := s.HistoricalRates(ctx, base, quote, day.Add(-maxAge), day)
+	if err != nil {
+		return 0, err
+	}
+
+	for _, rate := range slices.Backward(rates) {
+		age := day.Sub(rate.Date.UTC().Truncate(hoursPerDay * time.Hour))
+		if age >= 0 && age <= maxAge && rate.Rate > 0 && !math.IsNaN(rate.Rate) && !math.IsInf(rate.Rate, 0) {
+			return rate.Rate, nil
+		}
+	}
+
+	return 0, fmt.Errorf(
+		"fx: no recent rate for %s/%s on %s: %w",
+		base, quote, day.Format("2006-01-02"), ErrNoRateAvailable,
+	)
+}
+
+func (s *Service) fetchHistoricalRates(
+	ctx context.Context, base, quote string, fetchFrom, until, from time.Time, stored []Rate,
+) ([]Rate, error) {
+	fresh, err := s.provider.GetRates(base, quote, fetchFrom, until)
+	if err != nil {
+		return nil, fmt.Errorf("fx: historical rates: fetch %s/%s: %w", base, quote, err)
+	}
+
+	fresh, invalidRates := validHistoricalRates(fresh, base, quote, fetchFrom, until)
+	if invalidRates > 0 {
+		slog.Warn("fx: ignored invalid historical rate rows", "base", base, "quote", quote, "count", invalidRates)
+	}
+
+	if len(fresh) == 0 {
+		return stored, nil
+	}
+
+	err = s.persistHistoricalRates(ctx, base, quote, fresh)
+	if err != nil {
+		return nil, err
+	}
+
+	return mergeRates(stored, fresh, from, until), nil
+}
+
+func (s *Service) persistHistoricalRates(ctx context.Context, base, quote string, rates []Rate) error {
+	err := s.store.UpsertRates(ctx, rates)
+	if err != nil {
+		return fmt.Errorf("fx: historical rates: persist %s/%s: %w", base, quote, err)
+	}
+
+	s.mu.Lock()
+	for _, rate := range rates {
+		day := rate.Date.UTC().Truncate(hoursPerDay * time.Hour)
+		s.cache[cacheKey{base: base, quote: quote, day: day}] = rate.Rate
+	}
+	s.mu.Unlock()
+
+	return nil
+}
+
+func hasRateGap(rates []Rate, maxGap time.Duration) bool {
+	for i := 1; i < len(rates); i++ {
+		if rates[i].Date.Sub(rates[i-1].Date) > maxGap {
+			return true
+		}
+	}
+
+	return false
+}
+
+func maxRateDate(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+
+	return b
+}
+
+func mergeRates(existing, fresh []Rate, from, until time.Time) []Rate {
+	byDate := make(map[time.Time]Rate, len(existing)+len(fresh))
+	all := make([]Rate, 0, len(existing)+len(fresh))
+	all = append(all, existing...)
+
+	all = append(all, fresh...)
+	for _, rate := range all {
+		day := rate.Date.UTC().Truncate(hoursPerDay * time.Hour)
+		if day.Before(from) || day.After(until) || rate.Rate <= 0 {
+			continue
+		}
+
+		rate.Date = day
+		byDate[day] = rate
+	}
+
+	result := make([]Rate, 0, len(byDate))
+	for _, rate := range byDate {
+		result = append(result, rate)
+	}
+
+	slices.SortFunc(result, func(a, b Rate) int { return a.Date.Compare(b.Date) })
+
+	return result
+}
+
+func validHistoricalRates(rates []Rate, base, quote string, from, until time.Time) ([]Rate, int) {
+	valid := make([]Rate, 0, len(rates))
+	for _, rate := range rates {
+		day := rate.Date.UTC().Truncate(hoursPerDay * time.Hour)
+		if !strings.EqualFold(rate.BaseCurrency, base) || !strings.EqualFold(rate.QuoteCurrency, quote) ||
+			rate.Date.IsZero() || day.Before(from) || day.After(until) ||
+			rate.Rate <= 0 || math.IsNaN(rate.Rate) || math.IsInf(rate.Rate, 0) {
+			continue
+		}
+
+		rate.BaseCurrency = base
+		rate.QuoteCurrency = quote
+		rate.Date = day
+		valid = append(valid, rate)
+	}
+
+	return valid, len(rates) - len(valid)
 }
 
 // rateFor resolves a rate through cache → store → provider, applying an

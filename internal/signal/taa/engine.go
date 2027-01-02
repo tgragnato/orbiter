@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"tgragnato.it/orbiter/internal/ml"
 	"tgragnato.it/orbiter/internal/portfolio"
+	"tgragnato.it/orbiter/internal/portfolio/fx"
 	"tgragnato.it/orbiter/internal/signal"
 )
 
@@ -33,6 +35,11 @@ type PMCReader interface {
 // given holding symbol.
 type ConvictionProvider interface {
 	Conviction(symbol string) float64
+}
+
+// ForecastProvider supplies the current predictions for trained horizons.
+type ForecastProvider interface {
+	Forecasts(ctx context.Context) ([]ml.HorizonForecast, error)
 }
 
 // Config controls the friction gate parameters.
@@ -55,10 +62,13 @@ type Config struct {
 // constraints are met.
 type Engine struct {
 	mu         sync.RWMutex
+	evalMu     sync.Mutex
 	store      portfolio.HoldingsStore
 	pmc        PMCReader
 	conviction ConvictionProvider
 	symbols    SymbolProvider // optional; nil disables entry signal evaluation
+	horizons   ForecastProvider
+	fxService  *fx.Service
 	dispatcher signal.Dispatcher
 	cfg        Config // protected by mu
 }
@@ -74,13 +84,33 @@ func NewEngine(
 ) *Engine {
 	return &Engine{
 		mu:         sync.RWMutex{},
+		evalMu:     sync.Mutex{},
 		store:      store,
 		pmc:        pmc,
 		conviction: conviction,
 		symbols:    symbols,
+		horizons:   nil,
+		fxService:  nil,
 		dispatcher: dispatcher,
 		cfg:        cfg,
 	}
+}
+
+// NewHorizonEngine creates an engine driven by distinct forecast horizons.
+func NewHorizonEngine(
+	store portfolio.HoldingsStore, pmc PMCReader, forecasts ForecastProvider, dispatcher signal.Dispatcher, cfg Config,
+) *Engine {
+	engine := NewEngine(store, pmc, nil, nil, dispatcher, cfg)
+	engine.horizons = forecasts
+
+	return engine
+}
+
+// WithFXService enables base-currency valuation for horizon-driven satellite allocations.
+func (e *Engine) WithFXService(service *fx.Service) *Engine {
+	e.fxService = service
+
+	return e
 }
 
 // SetConfig atomically replaces the engine's friction parameters.
@@ -102,76 +132,105 @@ func (e *Engine) GetConfig() Config {
 
 // Evaluate loads all holdings and dispatches appropriate TAA signals.
 // It is safe to call repeatedly (e.g. on an EOD timer).
-//
-//nolint:cyclop // inherent complexity of multi-step TAA evaluation
 func (e *Engine) Evaluate(ctx context.Context) error {
-	// Snapshot the config once so the evaluation uses a consistent set of
-	// parameters even if SetConfig is called concurrently.
+	e.evalMu.Lock()
+	defer e.evalMu.Unlock()
+
 	cfg := e.GetConfig()
 
 	holdings, err := e.store.ListHoldings(ctx)
 	if err != nil {
-		return fmt.Errorf("taa.Evaluate: list holdings: %w", err)
+		err = fmt.Errorf("taa.Evaluate: list holdings: %w", err)
+		e.markEvaluationFailed(err)
+
+		return err
+	}
+
+	if e.horizons != nil {
+		return e.evaluateHorizons(ctx, holdings, cfg)
 	}
 
 	now := time.Now().UTC()
+	messages := e.legacyMessages(ctx, holdings, cfg, now)
 
-	// Core holdings: per-holding PMC floor check.
+	err = ctx.Err()
+	if err != nil {
+		e.markEvaluationFailed(err)
+
+		return fmt.Errorf("taa.Evaluate: %w", err)
+	}
+
+	if publisher, ok := e.dispatcher.(interface {
+		PublishEvaluation(at time.Time, messages []signal.Message)
+	}); ok {
+		publisher.PublishEvaluation(now, messages)
+	} else {
+		err = e.dispatchMessages(messages)
+		if err != nil {
+			return err
+		}
+	}
+
+	e.logMessages(messages)
+
+	return nil
+}
+
+func (e *Engine) legacyMessages(
+	ctx context.Context, holdings []portfolio.Holding, cfg Config, now time.Time,
+) []signal.Message {
+	var messages []signal.Message
+
 	for i := range holdings {
-		if !holdings[i].TAAEnabled || holdings[i].Quantity <= 0 || holdings[i].AllocationType != portfolio.AllocationCore {
-			continue
-		}
-
-		e.evaluateCore(ctx, holdings[i], now)
-	}
-
-	// Satellite holdings: portfolio-level conviction-weighted optimizer.
-	msgs := optimizeSatellite(holdings, e.conviction, cfg, now)
-
-	for i := range msgs {
-		msg := msgs[i]
-
-		dispErr := e.dispatcher.Dispatch(msg)
-		if dispErr != nil {
-			slog.Error("dispatch rebalance signal", "symbol", msg.Instrument, "error", dispErr)
-		} else {
-			slog.Info("rebalance signal dispatched",
-				"symbol", msg.Instrument,
-				"current_weight", msg.CurrentWeight,
-				"target_weight", msg.TargetWeight,
-				"delta", msg.Delta,
-				"currency", msg.Currency,
-			)
-		}
-	}
-
-	// Entry signals: tracked symbols not yet held with strong conviction.
-	if e.symbols != nil {
-		entryMsgs := evaluateEntries(holdings, e.symbols.Symbols(), e.conviction, cfg, now)
-
-		for i := range entryMsgs {
-			msg := entryMsgs[i]
-
-			dispErr := e.dispatcher.Dispatch(msg)
-			if dispErr != nil {
-				slog.Error("dispatch entry signal", "symbol", msg.Instrument, "error", dispErr)
-			} else {
-				slog.Info("entry signal dispatched",
-					"symbol", msg.Instrument,
-					"target_weight", msg.TargetWeight,
-					"delta", msg.Delta,
-					"currency", msg.Currency,
-				)
+		holding := holdings[i]
+		if holding.TAAEnabled && holding.Quantity > 0 && holding.AllocationType == portfolio.AllocationCore {
+			if msg, ok := e.evaluateCore(ctx, holding, now); ok {
+				messages = append(messages, msg)
 			}
+		}
+	}
+
+	messages = append(messages, optimizeSatellite(holdings, e.conviction, cfg, now)...)
+	if e.symbols != nil {
+		messages = append(messages, evaluateEntries(holdings, e.symbols.Symbols(), e.conviction, cfg, now)...)
+	}
+
+	return messages
+}
+
+func (e *Engine) dispatchMessages(messages []signal.Message) error {
+	for i := range messages {
+		err := e.dispatcher.Dispatch(messages[i])
+		if err != nil {
+			return fmt.Errorf("taa.Evaluate: dispatch %s: %w", messages[i].Instrument, err)
 		}
 	}
 
 	return nil
 }
 
-func (e *Engine) evaluateCore(ctx context.Context, holding portfolio.Holding, now time.Time) {
+func (e *Engine) logMessages(messages []signal.Message) {
+	for i := range messages {
+		msg := messages[i]
+		slog.Info("taa signal evaluated", "symbol", msg.Instrument, "type", msg.Type,
+			"current_weight", msg.CurrentWeight, "target_weight", msg.TargetWeight,
+			"delta", msg.Delta, "currency", msg.Currency, "market_price", msg.MarketPrice, "pmc", msg.PMC)
+	}
+}
+
+func (e *Engine) markEvaluationFailed(err error) {
+	if publisher, ok := e.dispatcher.(interface{ EvaluationFailed(err error) }); ok {
+		publisher.EvaluationFailed(err)
+	}
+}
+
+func (e *Engine) evaluateCore(ctx context.Context, holding portfolio.Holding, now time.Time) (signal.Message, bool) {
 	if holding.MarketPrice <= 0 {
-		return
+		return signal.Message{
+			Type: "", CreatedAt: time.Time{}, Instrument: "", Summary: "", OrderID: "",
+			Conviction: 0, TargetWeight: 0, CurrentWeight: 0, Delta: 0, Currency: "",
+			MarketPrice: 0, PMC: 0,
+		}, false
 	}
 
 	// Prefer PMC embedded in the holding (computed from transaction history);
@@ -183,22 +242,24 @@ func (e *Engine) evaluateCore(ctx context.Context, holding portfolio.Holding, no
 
 		pmc, err = e.pmc.PMC(ctx, holding.Symbol)
 		if err != nil || pmc <= 0 {
-			return
+			return signal.Message{
+				Type: "", CreatedAt: time.Time{}, Instrument: "", Summary: "", OrderID: "",
+				Conviction: 0, TargetWeight: 0, CurrentWeight: 0, Delta: 0, Currency: "",
+				MarketPrice: 0, PMC: 0,
+			}, false
 		}
 	}
 
 	// Floor triggered: current price ≤ PMC → emit alert.
 	if holding.MarketPrice <= pmc {
-		msg := signal.NewCorePMCFloorAlert(now, holding.Symbol, holding.MarketPrice, pmc)
-
-		err := e.dispatcher.Dispatch(msg)
-		if err != nil {
-			slog.Error("dispatch core PMC floor alert", "symbol", holding.Symbol, "error", err)
-		} else {
-			slog.Info("core PMC floor alert dispatched", "symbol", holding.Symbol,
-				"market_price", holding.MarketPrice, "pmc", pmc)
-		}
+		return signal.NewCorePMCFloorAlert(now, holding.Symbol, holding.MarketPrice, pmc), true
 	}
+
+	return signal.Message{
+		Type: "", CreatedAt: time.Time{}, Instrument: "", Summary: "", OrderID: "",
+		Conviction: 0, TargetWeight: 0, CurrentWeight: 0, Delta: 0, Currency: "",
+		MarketPrice: 0, PMC: 0,
+	}, false
 }
 
 func abs(v float64) float64 {

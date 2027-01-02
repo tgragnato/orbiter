@@ -135,189 +135,223 @@ func (m RootModel) WithTAAEngine(engine *taa.Engine) RootModel {
 	return m
 }
 
-// Init starts the holdings and logs tab background processing.
+// Init starts the holdings, signals, and logs tab background processing.
 func (m RootModel) Init() tea.Cmd {
-	return tea.Batch(m.holdingsTab.Init(), m.logsTab.Init())
+	return tea.Batch(m.holdingsTab.Init(), m.signalsTab.Init(), m.logsTab.Init())
 }
 
 // Update handles incoming messages and routes them to the appropriate sub-model.
-//
-//nolint:gocognit,cyclop,gocyclo,funlen // root model dispatch; splitting would obscure the routing logic
 func (m RootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, nil
 	}
 
-	// Log entries are always routed to the logs tab regardless of which tab is active.
 	if entry, ok := msg.(LogEntry); ok {
-		updated, cmd := m.logsTab.Update(entry)
-		if next, ok := updated.(LogsTabModel); ok {
-			m.logsTab = next
-		}
+		return updateLogs(m, entry)
+	}
 
-		return m, cmd
+	switch msg.(type) {
+	case signalsTickMsg, signalsMsg:
+		return updateSignals(m, msg)
 	}
 
 	if key, ok := msg.(tea.KeyMsg); ok {
-		switch key.String() {
-		case "ctrl+c", "q":
-			m.quitting = true
-			m.holdingsTab.quit = true
-			m.signalsTab.quit = true
-			m.settingsTab.quit = true
-			m.logsTab.quit = true
-
-			return m, tea.Quit
-		case keyTab, "l":
-			if m.activeTab == tabHoldings &&
-				(m.holdingsTab.mode == modeAddTx || m.holdingsTab.mode == modeAddWatchlist) {
-				break
-			}
-
-			if m.activeTab == tabTransactions &&
-				(m.transactionsTab.mode == txModeAdding || m.transactionsTab.mode == txModeEditing) {
-				break
-			}
-
-			m.activeTab = (m.activeTab + 1) % tabCount
-
-			return m, m.initActiveTab()
-		case keyShiftTab, "h":
-			if m.activeTab == tabHoldings &&
-				(m.holdingsTab.mode == modeAddTx || m.holdingsTab.mode == modeAddWatchlist) {
-				break
-			}
-
-			if m.activeTab == tabTransactions &&
-				(m.transactionsTab.mode == txModeAdding || m.transactionsTab.mode == txModeEditing) {
-				break
-			}
-
-			m.activeTab = (m.activeTab + tabCount - 1) % tabCount
-
-			return m, m.initActiveTab()
+		updated, cmd, handled := handleRootKey(m, key)
+		if handled {
+			return updated, cmd
 		}
 	}
 
-	// settingsSavedMsg must reach both the settings tab (UI status) and root-level
-	// hot-reload logic, so we intercept it here rather than routing to the active tab.
 	if saved, ok := msg.(settingsSavedMsg); ok {
 		return m.handleSettingsSaved(saved)
 	}
 
-	// Transactions modified in Tab 5 → refresh the holdings tab so PMC/qty stay current.
 	if _, ok := msg.(txChangedMsg); ok {
 		m.holdingsTab.loading = true
 
 		return m, m.holdingsTab.refreshCmd()
 	}
 
-	// WindowSizeMsg must reach every tab, not just the active one. Off-screen tabs
-	// would otherwise keep stale (or zero) dimensions and appear broken when the
-	// user navigates to them. The chrome (tab bar + help line) occupies 2 rows;
-	// the remaining height is forwarded as the content area to each sub-model.
-	if size, ok := msg.(tea.WindowSizeMsg); ok { //nolint:nestif // dispatch to each sub-model; extraction adds indirection
-		m.width = size.Width
-		m.height = size.Height
-		contentH := max(size.Height-chromeLines, 0)
-		tabMsg := tea.WindowSizeMsg{Width: size.Width, Height: contentH}
-		cmds := make([]tea.Cmd, 0, tabCount)
-
-		var cmd tea.Cmd
-
-		var updated tea.Model
-
-		updated, cmd = m.holdingsTab.Update(tabMsg)
-		if tabModel, ok := updated.(Model); ok {
-			m.holdingsTab = tabModel
-		}
-
-		cmds = append(cmds, cmd)
-
-		updated, cmd = m.signalsTab.Update(tabMsg)
-		if tabModel, ok := updated.(SignalsTabModel); ok {
-			m.signalsTab = tabModel
-		}
-
-		cmds = append(cmds, cmd)
-
-		updated, cmd = m.settingsTab.Update(tabMsg)
-		if tabModel, ok := updated.(SettingsTabModel); ok {
-			m.settingsTab = tabModel
-		}
-
-		cmds = append(cmds, cmd)
-
-		updated, cmd = m.logsTab.Update(tabMsg)
-		if tabModel, ok := updated.(LogsTabModel); ok {
-			m.logsTab = tabModel
-		}
-
-		cmds = append(cmds, cmd)
-
-		updated, cmd = m.transactionsTab.Update(tabMsg)
-		if tabModel, ok := updated.(TransactionsTabModel); ok {
-			m.transactionsTab = tabModel
-		}
-
-		cmds = append(cmds, cmd)
-
-		updated, cmd = m.analyticsTab.Update(tabMsg)
-		if tabModel, ok := updated.(AnalyticsTabModel); ok {
-			m.analyticsTab = tabModel
-		}
-
-		cmds = append(cmds, cmd)
-
-		return m, tea.Batch(cmds...)
+	if size, ok := msg.(tea.WindowSizeMsg); ok {
+		return updateAllTabSizes(m, size)
 	}
 
-	switch m.activeTab {
+	return updateActiveTab(m, msg)
+}
+
+func updateLogs(model RootModel, entry LogEntry) (tea.Model, tea.Cmd) {
+	updated, cmd := model.logsTab.Update(entry)
+	if next, ok := updated.(LogsTabModel); ok {
+		model.logsTab = next
+	}
+
+	return model, cmd
+}
+
+func updateSignals(model RootModel, msg tea.Msg) (tea.Model, tea.Cmd) {
+	updated, cmd := model.signalsTab.Update(msg)
+	if next, ok := updated.(SignalsTabModel); ok {
+		model.signalsTab = next
+	}
+
+	return model, cmd
+}
+
+func handleRootKey(model RootModel, key tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
+	switch key.String() {
+	case "ctrl+c", "q":
+		model.quitting = true
+		model.holdingsTab.quit = true
+		model.signalsTab.quit = true
+		model.settingsTab.quit = true
+		model.logsTab.quit = true
+
+		return model, tea.Quit, true
+	case keyTab, "l":
+		if !canSwitchTabs(model) {
+			return model, nil, false
+		}
+
+		model.activeTab = (model.activeTab + 1) % tabCount
+
+		return model, model.initActiveTab(), true
+	case keyShiftTab, "h":
+		if !canSwitchTabs(model) {
+			return model, nil, false
+		}
+
+		model.activeTab = (model.activeTab + tabCount - 1) % tabCount
+
+		return model, model.initActiveTab(), true
+	default:
+		return model, nil, false
+	}
+}
+
+func canSwitchTabs(model RootModel) bool {
+	if model.activeTab == tabHoldings &&
+		(model.holdingsTab.mode == modeAddTx || model.holdingsTab.mode == modeAddWatchlist) {
+		return false
+	}
+
+	return model.activeTab != tabTransactions ||
+		(model.transactionsTab.mode != txModeAdding && model.transactionsTab.mode != txModeEditing)
+}
+
+func updateAllTabSizes(model RootModel, size tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
+	model.width = size.Width
+	model.height = size.Height
+	tabMsg := tea.WindowSizeMsg{Width: size.Width, Height: max(size.Height-chromeLines, 0)}
+	cmds := make([]tea.Cmd, 0, tabCount)
+
+	updated, cmd := model.holdingsTab.Update(tabMsg)
+	if tabModel, ok := updated.(Model); ok {
+		model.holdingsTab = tabModel
+	}
+
+	cmds = append(cmds, cmd)
+
+	updated, cmd = model.signalsTab.Update(tabMsg)
+	if tabModel, ok := updated.(SignalsTabModel); ok {
+		model.signalsTab = tabModel
+	}
+
+	cmds = append(cmds, cmd)
+
+	updated, cmd = model.settingsTab.Update(tabMsg)
+	if tabModel, ok := updated.(SettingsTabModel); ok {
+		model.settingsTab = tabModel
+	}
+
+	cmds = append(cmds, cmd)
+
+	updated, cmd = model.logsTab.Update(tabMsg)
+	if tabModel, ok := updated.(LogsTabModel); ok {
+		model.logsTab = tabModel
+	}
+
+	cmds = append(cmds, cmd)
+
+	updated, cmd = model.transactionsTab.Update(tabMsg)
+	if tabModel, ok := updated.(TransactionsTabModel); ok {
+		model.transactionsTab = tabModel
+	}
+
+	cmds = append(cmds, cmd)
+
+	updated, cmd = model.analyticsTab.Update(tabMsg)
+	if tabModel, ok := updated.(AnalyticsTabModel); ok {
+		model.analyticsTab = tabModel
+	}
+
+	cmds = append(cmds, cmd)
+
+	return model, tea.Batch(cmds...)
+}
+
+func updateActiveTab(model RootModel, msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch model.activeTab {
+	case tabHoldings, tabSignals, tabSettings:
+		return updatePrimaryTab(model, msg)
+	default:
+		return updateSecondaryTab(model, msg)
+	}
+}
+
+func updatePrimaryTab(model RootModel, msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch model.activeTab {
 	case tabHoldings:
-		updated, cmd := m.holdingsTab.Update(msg)
+		updated, cmd := model.holdingsTab.Update(msg)
 		if next, ok := updated.(Model); ok {
-			m.holdingsTab = next
+			model.holdingsTab = next
 		}
 
-		return m, cmd
+		return model, cmd
 	case tabSignals:
-		updated, cmd := m.signalsTab.Update(msg)
+		updated, cmd := model.signalsTab.Update(msg)
 		if next, ok := updated.(SignalsTabModel); ok {
-			m.signalsTab = next
+			model.signalsTab = next
 		}
 
-		return m, cmd
+		return model, cmd
 	case tabSettings:
-		updated, cmd := m.settingsTab.Update(msg)
+		updated, cmd := model.settingsTab.Update(msg)
 		if next, ok := updated.(SettingsTabModel); ok {
-			m.settingsTab = next
+			model.settingsTab = next
 		}
 
-		return m, cmd
-	case tabLogs:
-		updated, cmd := m.logsTab.Update(msg)
-		if next, ok := updated.(LogsTabModel); ok {
-			m.logsTab = next
-		}
-
-		return m, cmd
-	case tabTransactions:
-		updated, cmd := m.transactionsTab.Update(msg)
-		if next, ok := updated.(TransactionsTabModel); ok {
-			m.transactionsTab = next
-		}
-
-		return m, cmd
-	case tabAnalytics:
-		updated, cmd := m.analyticsTab.Update(msg)
-		if next, ok := updated.(AnalyticsTabModel); ok {
-			m.analyticsTab = next
-		}
-
-		return m, cmd
+		return model, cmd
 	}
 
-	return m, nil
+	return model, nil
+}
+
+func updateSecondaryTab(model RootModel, msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch model.activeTab {
+	case tabLogs:
+		updated, cmd := model.logsTab.Update(msg)
+		if next, ok := updated.(LogsTabModel); ok {
+			model.logsTab = next
+		}
+
+		return model, cmd
+	case tabTransactions:
+		updated, cmd := model.transactionsTab.Update(msg)
+		if next, ok := updated.(TransactionsTabModel); ok {
+			model.transactionsTab = next
+		}
+
+		return model, cmd
+	case tabAnalytics:
+		updated, cmd := model.analyticsTab.Update(msg)
+		if next, ok := updated.(AnalyticsTabModel); ok {
+			model.analyticsTab = next
+		}
+
+		return model, cmd
+	}
+
+	return model, nil
 }
 
 // View renders the root model including tab bar, help line, and active tab body.
@@ -429,6 +463,10 @@ func (m RootModel) handleSettingsSaved(saved settingsSavedMsg) (tea.Model, tea.C
 		m.updater.SetBaseCurrency(saved.currency)
 	}
 
+	if engine, ok := m.signalsTab.mlEngine.(interface{ SetBaseCurrency(currency string) }); ok && saved.currency != "" {
+		engine.SetBaseCurrency(saved.currency)
+	}
+
 	// Reflect the new base currency in the holdings tab (currency suffix in summary bar).
 	if saved.currency != "" {
 		m.holdingsTab = m.holdingsTab.WithBaseCurrency(saved.currency)
@@ -489,7 +527,7 @@ func (m RootModel) initActiveTab() tea.Cmd {
 	case tabHoldings:
 		return m.holdingsTab.Init()
 	case tabSignals:
-		return m.signalsTab.Init()
+		return m.signalsTab.refreshCmd()
 	case tabSettings:
 		return m.settingsTab.Init()
 	case tabLogs:

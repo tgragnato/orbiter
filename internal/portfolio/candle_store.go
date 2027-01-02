@@ -3,6 +3,7 @@ package portfolio
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -127,4 +128,38 @@ func (s *PostgresStore) LatestCandleDate(ctx context.Context, symbol string) (ti
 	}
 
 	return latestTime.Time.UTC(), nil
+}
+
+// CandleHistoryCoverage returns the successfully requested historical range.
+func (s *PostgresStore) CandleHistoryCoverage(ctx context.Context, symbol string) (time.Time, time.Time, error) {
+	var from, through time.Time
+
+	err := s.db.QueryRowContext(ctx, `
+		SELECT covered_from, covered_through FROM candle_history_coverage WHERE symbol = $1`, symbol).
+		Scan(&from, &through)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, time.Time{}, nil
+	}
+
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("portfolio.CandleHistoryCoverage: %s: %w", symbol, err)
+	}
+
+	return from.UTC(), through.UTC(), nil
+}
+
+// SetCandleHistoryCoverage records a range only after its candles are stored.
+func (s *PostgresStore) SetCandleHistoryCoverage(ctx context.Context, symbol string, from, through time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO candle_history_coverage (symbol, covered_from, covered_through)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (symbol) DO UPDATE SET
+			covered_from = LEAST(candle_history_coverage.covered_from, EXCLUDED.covered_from),
+			covered_through = GREATEST(candle_history_coverage.covered_through, EXCLUDED.covered_through)`,
+		symbol, from.UTC(), through.UTC())
+	if err != nil {
+		return fmt.Errorf("portfolio.SetCandleHistoryCoverage: %s: %w", symbol, err)
+	}
+
+	return nil
 }

@@ -28,6 +28,10 @@ import (
 	signals "tgragnato.it/orbiter/internal/tui"
 )
 
+var errUnsupportedHorizonDispatcher = errors.New(
+	"startup: signal dispatcher does not support horizon snapshots",
+)
+
 // Sentinel errors for configuration parsing.
 var (
 	// ErrUnexpectedArgs is returned when unexpected positional arguments are passed.
@@ -46,13 +50,11 @@ const (
 
 // Default ML walk-forward configuration values.
 const (
-	mlTrainSize    = 1250
-	mlTestSize     = 60
-	mlEmbargo      = 10
-	mlLabelHorizon = 5
-	mlNTrees       = 50
-	mlMaxDepth     = 5
-	mlMinSamples   = 10
+	mlTrainSize  = 1250
+	mlTestSize   = 60
+	mlNTrees     = 50
+	mlMaxDepth   = 5
+	mlMinSamples = 10
 )
 
 // priceFeedInterval is the interval between price feed refresh runs.
@@ -118,7 +120,6 @@ func Run(ctx context.Context, args []string) error {
 	return runTUI(ctx, args)
 }
 
-//nolint:gocognit,cyclop,nestif,funlen,maintidx // startup wiring; inherent complexity
 func runTUI(ctx context.Context, args []string) error {
 	conf, err := parseConfig(args, os.Getenv)
 	if err != nil {
@@ -141,131 +142,179 @@ func runTUI(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	signalRuntime := newSignalRTFn()
+	return runTUIApplication(ctx, sqlDB, configSvc)
+}
+
+type runtimeServices struct {
+	store          portfolio.HoldingsStore
+	txStore        portfolio.TransactionStore
+	priceStore     feed.PriceStore
+	logCh          signals.LogChannel
+	yahooProvider  *data.YahooProvider
+	fxSvc          *fx.Service
+	candleProvider data.DataProvider
+	runner         *horizonRunner
+	baseCurrency   string
+	brokerConfig   configuration.TAABrokerConfig
+}
+
+func runTUIApplication(ctx context.Context, sqlDB *sql.DB, configSvc *configuration.Service) error {
+	services := initializeRuntimeServices(ctx, sqlDB, configSvc)
+
+	signalRuntime, taaEngine, err := createHorizonRuntime(services)
+	if err != nil {
+		return err
+	}
+
+	startHorizonEvaluation(ctx, services.runner, taaEngine)
+
+	analyticsRepo := analytics.NewPostgresRepository(sqlDB)
+	twrEngine := analytics.NewTWREngine(analyticsRepo)
+
+	if store, ok := services.store.(*portfolio.PostgresStore); ok {
+		store.WithPortfolioID("MAIN")
+	}
+
+	priceFeed := newPriceFeed(ctx, services, twrEngine)
+	rootModel := newApplicationRootModel(services, signalRuntime, priceFeed, twrEngine, taaEngine, configSvc)
+	program := newProgramFn(rootModel, tea.WithAltScreen())
+
+	_, runErr := program.Run()
+	if runErr != nil {
+		return fmt.Errorf("tui runtime failed: %w", runErr)
+	}
+
+	return nil
+}
+
+func initializeRuntimeServices(
+	ctx context.Context,
+	sqlDB *sql.DB,
+	configSvc *configuration.Service,
+) runtimeServices {
+	yahooAPIKey, baseCurrency, brokerConfig := readRuntimeConfig(ctx, configSvc)
 	store := newStoreFn(sqlDB)
+	txStore, _ := store.(portfolio.TransactionStore)
+	priceStore, _ := store.(feed.PriceStore)
 
-	// *portfolio.PostgresStore implements both TransactionStore and feed.PriceStore.
-	// In tests the injected fake may not, so we guard with type assertions.
-	var txStore portfolio.TransactionStore
-
-	if ts, ok := store.(portfolio.TransactionStore); ok {
-		txStore = ts
-	}
-
-	var priceStore feed.PriceStore
-
-	if ps, ok := store.(feed.PriceStore); ok {
-		priceStore = ps
-	}
-
-	// Redirect slog to the TUI log tab before any goroutine starts.
 	logCh := signals.NewLogChannel()
 	slog.SetDefault(slog.New(signals.NewTUIHandler(logCh)))
 
-	// Load configuration settings (base currency, Yahoo credentials, broker params).
-	var yahooAPIKey string
-
-	baseCurrency := "EUR"
-	brokerCfg := configuration.TAABrokerConfig{
-		TaxRate:          defaultTaxRate,
-		BrokerFeePercent: defaultBrokerFeePercent,
-		MaxBrokerFee:     defaultMaxBrokerFee,
-		Buffer:           defaultBuffer,
-	}
-
-	if configSvc != nil {
-		creds, credErr := configSvc.GetYahooCredentials(ctx)
-		if credErr == nil {
-			yahooAPIKey = creds.APIKey
-		} else {
-			slog.Warn("startup: could not read yahoo credentials", "error", credErr)
-		}
-
-		bc, bcErr := configSvc.GetBaseCurrency(ctx)
-		if bcErr == nil && bc != "" {
-			baseCurrency = bc
-		} else if bcErr != nil {
-			slog.Warn("startup: could not read base currency, defaulting to EUR", "error", bcErr)
-		}
-
-		fetchedBrokerCfg, brokerErr := configSvc.GetBrokerConfig(ctx)
-		if brokerErr == nil {
-			brokerCfg = fetchedBrokerCfg
-		} else {
-			slog.Warn("startup: could not read broker config, using defaults", "error", brokerErr)
-		}
-	}
-
-	// ML engine with 24-hour auto-scheduling, checkpoint persistence, and
-	// per-symbol conviction scoring for the TAA engine.
-	//
-	// The raw Yahoo provider is wrapped with a DB-backed candle cache so that
-	// historical EOD data is fetched from Yahoo only once per symbol. Subsequent
-	// featurizer runs (training + inference) query the local eod_candles table
-	// and only request the delta (new days since last cache update) from Yahoo.
 	yahooProvider := data.NewYahooProvider(&http.Client{
 		Timeout:       httpClientTimeout,
 		Transport:     nil,
 		CheckRedirect: nil,
 		Jar:           nil,
 	}).WithAPIKey(yahooAPIKey)
+	fxStore := fx.NewPostgresStore(sqlDB)
+	fxProvider := data.NewYahooFXProviderWithProvider(yahooProvider)
+	fxSvc := fx.NewService(fxProvider, fxStore)
 
 	var candleProvider data.DataProvider = yahooProvider
-
-	if cs, ok := store.(data.CandleStorer); ok {
-		candleProvider = data.NewCachingProvider(yahooProvider, cs)
+	if candleStore, ok := store.(data.CandleStorer); ok {
+		candleProvider = data.NewCachingProvider(yahooProvider, candleStore)
 	}
 
-	ckpt := ml.NewCheckpoint(sqlDB)
+	var historyProvider featurizer.HorizonHistoryProvider = directHorizonHistory{provider: yahooProvider}
+	if historyStore, ok := store.(data.HistoryStorer); ok {
+		historyProvider = data.NewHistoryProvider(yahooProvider, historyStore)
+	} else {
+		slog.Warn("ml: persistent historical cache is unavailable")
+	}
 
-	runner := newMLRunner(ml.NewEngine(), func() []ml.Sample {
-		samples, sampleErr := featurizer.ExtractMLSamples(ctx, store, candleProvider)
-		if sampleErr != nil {
-			slog.Warn("ml: sample extraction failed", "error", sampleErr)
+	runner := newHorizonRunner(store, historyProvider, ml.NewCheckpoint(sqlDB), ml.WalkForwardConfig{
+		TrainSize: mlTrainSize, TestSize: mlTestSize, NTrees: mlNTrees,
+		MaxDepth: mlMaxDepth, MinSamples: mlMinSamples,
+		Embargo: 0, LabelHorizon: 0, FeaturesPerSplit: 0,
+	}).WithFXService(fxSvc, baseCurrency)
 
-			return nil
-		}
+	return runtimeServices{
+		store: store, txStore: txStore, priceStore: priceStore,
+		logCh: logCh, yahooProvider: yahooProvider, fxSvc: fxSvc,
+		candleProvider: candleProvider, runner: runner,
+		baseCurrency: baseCurrency, brokerConfig: brokerConfig,
+	}
+}
 
-		return samples
-	}, ml.WalkForwardConfig{
-		TrainSize:        mlTrainSize,
-		TestSize:         mlTestSize,
-		Embargo:          mlEmbargo,
-		LabelHorizon:     mlLabelHorizon,
-		NTrees:           mlNTrees,
-		FeaturesPerSplit: ml.DefaultFeaturesPerSplit(),
-		MaxDepth:         mlMaxDepth,
-		MinSamples:       mlMinSamples,
-	}, ckpt, func(innerCtx context.Context) (map[string]ml.Sample, error) {
-		return featurizer.CurrentSamples(innerCtx, store, candleProvider)
+func readRuntimeConfig(
+	ctx context.Context,
+	configSvc *configuration.Service,
+) (string, string, configuration.TAABrokerConfig) {
+	apiKey := ""
+	baseCurrency := "EUR"
+
+	brokerConfig := configuration.TAABrokerConfig{
+		TaxRate:          defaultTaxRate,
+		BrokerFeePercent: defaultBrokerFeePercent,
+		MaxBrokerFee:     defaultMaxBrokerFee,
+		Buffer:           defaultBuffer,
+	}
+	if configSvc == nil {
+		return apiKey, baseCurrency, brokerConfig
+	}
+
+	credentials, err := configSvc.GetYahooCredentials(ctx)
+	if err != nil {
+		slog.Warn("startup: could not read yahoo credentials", "error", err)
+	} else {
+		apiKey = credentials.APIKey
+	}
+
+	currency, err := configSvc.GetBaseCurrency(ctx)
+	if err != nil {
+		slog.Warn("startup: could not read base currency, defaulting to EUR", "error", err)
+	} else if currency != "" {
+		baseCurrency = currency
+	}
+
+	configuredBroker, err := configSvc.GetBrokerConfig(ctx)
+	if err != nil {
+		slog.Warn("startup: could not read broker config, using defaults", "error", err)
+	} else {
+		brokerConfig = configuredBroker
+	}
+
+	return apiKey, baseCurrency, brokerConfig
+}
+
+func createHorizonRuntime(services runtimeServices) (signal.Runtime, *taa.Engine, error) {
+	signalRuntime := newSignalRTFn()
+
+	publisher, ok := signalRuntime.Dispatcher.(interface {
+		PublishHorizonEvaluation(at time.Time, core []signal.Message, horizons []signal.HorizonResult)
 	})
+	if !ok {
+		return signal.Runtime{}, nil, errUnsupportedHorizonDispatcher
+	}
 
-	go runner.run(ctx)
+	publisher.PublishHorizonEvaluation(time.Time{}, nil, nil)
 
-	// TAA engine: friction parameters are read from the DB at startup and can be
-	// updated at runtime from the Settings tab via taaEngine.SetConfig.
-	taaEngine := taa.NewEngine(
-		store,
+	taaEngine := taa.NewHorizonEngine(
+		services.store,
 		taa.NullPMCReader{},
-		runner,
-		runner,
+		services.runner,
 		signalRuntime.Dispatcher,
 		taa.Config{
-			TaxRate:          brokerCfg.TaxRate,
-			BrokerFeePercent: brokerCfg.BrokerFeePercent,
-			MaxBrokerFee:     brokerCfg.MaxBrokerFee,
-			Buffer:           brokerCfg.Buffer,
-			Currency:         baseCurrency,
+			TaxRate:          services.brokerConfig.TaxRate,
+			BrokerFeePercent: services.brokerConfig.BrokerFeePercent,
+			MaxBrokerFee:     services.brokerConfig.MaxBrokerFee,
+			Buffer:           services.brokerConfig.Buffer,
+			Currency:         services.baseCurrency,
 		},
-	)
+	).WithFXService(services.fxSvc)
 
-	// Block until the conviction map is populated from the DB checkpoint before
-	// the first TAA evaluation. Without this barrier, Evaluate races with
-	// seedConvictionScores and reads an empty map — all satellite signals are
-	// suppressed because conviction=0 never exceeds the friction gate.
-	<-runner.convictionReady
+	return signalRuntime, taaEngine, nil
+}
 
+func startHorizonEvaluation(ctx context.Context, runner *horizonRunner, taaEngine *taa.Engine) {
+	go runner.run(ctx)
 	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-runner.ready:
+		}
+
 		evalErr := taaEngine.Evaluate(ctx)
 		if evalErr != nil {
 			slog.Warn("taa initial evaluation failed", "error", evalErr)
@@ -278,6 +327,11 @@ func runTUI(ctx context.Context, args []string) error {
 			select {
 			case <-ctx.Done():
 				return
+			case <-runner.updates:
+				updateErr := taaEngine.Evaluate(ctx)
+				if updateErr != nil {
+					slog.Warn("taa model update evaluation failed", "error", updateErr)
+				}
 			case <-ticker.C:
 				periodicErr := taaEngine.Evaluate(ctx)
 				if periodicErr != nil {
@@ -286,81 +340,78 @@ func runTUI(ctx context.Context, args []string) error {
 			}
 		}
 	}()
+}
 
-	analyticsRepo := analytics.NewPostgresRepository(sqlDB)
-	twrEngine := analytics.NewTWREngine(analyticsRepo)
-
-	// Enable live cash-flow recording so TWR stays correct within the current
-	// session after AddTransaction, without waiting for the next startup backfill.
-	if ps, ok := store.(*portfolio.PostgresStore); ok {
-		ps.WithPortfolioID("MAIN")
+func newPriceFeed(
+	ctx context.Context,
+	services runtimeServices,
+	twrEngine *analytics.TWREngine,
+) *feed.Updater {
+	if services.priceStore == nil {
+		return nil
 	}
 
-	// FX engine: resolves historical and live exchange rates via Yahoo Finance.
-	// The provider lives in the data package (shared Yahoo client — no duplication).
-	fxStore := fx.NewPostgresStore(sqlDB)
-	fxProvider := data.NewYahooFXProviderWithProvider(yahooProvider)
-	fxSvc := fx.NewService(fxProvider, fxStore)
-
-	// Price feed: refresh EOD quotes every 30 minutes and sync dividend income when
-	// the store supports the DividendSyncer interface (no-op otherwise).
-	// After each refresh a NAV snapshot is recorded so the TWR chart accumulates
-	// data points over time. FX service converts multi-currency NAVs to base currency.
-	// priceFeed is declared outside the if-block so it can be wired into the root model
-	// for hot-reload support (SetBaseCurrency / TriggerBackfill on settings save).
 	var priceFeed *feed.Updater
-
-	if priceStore != nil {
-		if ds, ok := store.(feed.DividendSyncer); ok {
-			priceFeed = feed.NewWithDividendSync(priceStore, ds, candleProvider, priceFeedInterval)
-		} else {
-			priceFeed = feed.New(priceStore, candleProvider, priceFeedInterval)
-		}
-
-		priceFeed.WithNAVSnapshot(store, twrEngine, "MAIN")
-		priceFeed.WithFXService(fxSvc, baseCurrency)
-
-		if bf, ok := store.(feed.NAVBackfiller); ok {
-			priceFeed.WithNAVBackfill(bf)
-			priceFeed.WithCashFlowRecorder(twrEngine)
-		}
-
-		if sp, ok := store.(feed.SplitPersister); ok {
-			priceFeed.WithSplitPersister(sp)
-		}
-
-		if ws, ok := store.(feed.WatchlistPriceStore); ok {
-			priceFeed.WithWatchlistUpdater(ws)
-		}
-
-		go priceFeed.Run(ctx)
+	if dividendSyncer, ok := services.store.(feed.DividendSyncer); ok {
+		priceFeed = feed.NewWithDividendSync(
+			services.priceStore, dividendSyncer, services.candleProvider, priceFeedInterval,
+		)
+	} else {
+		priceFeed = feed.New(services.priceStore, services.candleProvider, priceFeedInterval)
 	}
 
-	// Wrap configSvc in an interface to avoid a non-nil interface holding a nil pointer.
-	var settingsSvc signals.SettingsService
+	priceFeed.WithNAVSnapshot(services.store, twrEngine, "MAIN")
+	priceFeed.WithFXService(services.fxSvc, services.baseCurrency)
 
+	if backfiller, ok := services.store.(feed.NAVBackfiller); ok {
+		priceFeed.WithNAVBackfill(backfiller)
+		priceFeed.WithCashFlowRecorder(twrEngine)
+	}
+
+	if splitPersister, ok := services.store.(feed.SplitPersister); ok {
+		priceFeed.WithSplitPersister(splitPersister)
+	}
+
+	if watchlistStore, ok := services.store.(feed.WatchlistPriceStore); ok {
+		priceFeed.WithWatchlistUpdater(watchlistStore)
+	}
+
+	go priceFeed.Run(ctx)
+
+	return priceFeed
+}
+
+func newApplicationRootModel(
+	services runtimeServices,
+	signalRuntime signal.Runtime,
+	priceFeed *feed.Updater,
+	twrEngine *analytics.TWREngine,
+	taaEngine *taa.Engine,
+	configSvc *configuration.Service,
+) tea.Model {
+	var settingsSvc signals.SettingsService
 	if configSvc != nil {
 		settingsSvc = configSvc
 	}
 
 	rootModel := newRootModelFn(
-		store, signalRuntime.ReadModel, runner, txStore, settingsSvc, logCh, twrEngine, baseCurrency,
+		services.store,
+		signalRuntime.ReadModel,
+		services.runner,
+		services.txStore,
+		settingsSvc,
+		services.logCh,
+		twrEngine,
+		services.baseCurrency,
 	)
 	// Wire hot-reload support when the concrete RootModel is available.
 	// In tests newRootModelFn may return a fake that does not implement these setters,
 	// in which case the type assertion returns ok=false and we skip gracefully.
 	if rm, ok := rootModel.(signals.RootModel); ok {
-		rootModel = rm.WithYahooProvider(yahooProvider).WithUpdater(priceFeed).WithTAAEngine(taaEngine)
+		rootModel = rm.WithYahooProvider(services.yahooProvider).WithUpdater(priceFeed).WithTAAEngine(taaEngine)
 	}
 
-	program := newProgramFn(rootModel, tea.WithAltScreen())
-
-	_, runErr := program.Run()
-	if runErr != nil {
-		return fmt.Errorf("tui runtime failed: %w", runErr)
-	}
-
-	return nil
+	return rootModel
 }
 
 func parseConfig(args []string, lookupEnv func(string) string) (config, error) {

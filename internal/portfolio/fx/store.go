@@ -20,6 +20,8 @@ type Store interface {
 	// Used to forward-fill over weekends and public holidays.
 	// Returns (zero, false, nil) when no row exists at all for the pair.
 	GetRateOnOrBefore(ctx context.Context, base, quote string, date time.Time) (float64, bool, error)
+	// GetRates returns the stored daily series for a pair within an inclusive date range.
+	GetRates(ctx context.Context, base, quote string, from, until time.Time) ([]Rate, error)
 }
 
 // PostgresStore implements Store backed by the fx_rates table.
@@ -58,7 +60,6 @@ func (s *PostgresStore) UpsertRates(ctx context.Context, rates []Rate) error {
 
 // GetRate returns the exact-date rate for a currency pair.
 // Returns (zero, false, nil) when not found.
-//
 func (s *PostgresStore) GetRate(ctx context.Context, base, quote string, date time.Time) (float64, bool, error) {
 	day := date.UTC().Truncate(hoursPerDay * time.Hour)
 
@@ -83,7 +84,6 @@ func (s *PostgresStore) GetRate(ctx context.Context, base, quote string, date ti
 
 // GetRateOnOrBefore returns the most recent rate whose rate_date ≤ date.
 // Returns (zero, false, nil) when no row exists for the pair at all.
-//
 func (s *PostgresStore) GetRateOnOrBefore(
 	ctx context.Context, base, quote string, date time.Time,
 ) (float64, bool, error) {
@@ -108,4 +108,42 @@ func (s *PostgresStore) GetRateOnOrBefore(
 	}
 
 	return rate, true, nil
+}
+
+// GetRates returns the stored daily rate series in ascending date order.
+func (s *PostgresStore) GetRates(
+	ctx context.Context, base, quote string, from, until time.Time,
+) ([]Rate, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT base_currency, quote_currency, rate_date, rate
+		FROM fx_rates
+		WHERE base_currency = $1 AND quote_currency = $2
+		  AND rate_date >= $3 AND rate_date <= $4
+		ORDER BY rate_date ASC
+	`, base, quote, from.UTC().Truncate(hoursPerDay*time.Hour), until.UTC().Truncate(hoursPerDay*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("fx: get rates %s/%s: %w", base, quote, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var rates []Rate
+
+	for rows.Next() {
+		var rate Rate
+
+		err := rows.Scan(&rate.BaseCurrency, &rate.QuoteCurrency, &rate.Date, &rate.Rate)
+		if err != nil {
+			return nil, fmt.Errorf("fx: scan rates %s/%s: %w", base, quote, err)
+		}
+
+		rate.Date = rate.Date.UTC()
+		rates = append(rates, rate)
+	}
+
+	err = rows.Err()
+	if err != nil {
+		return nil, fmt.Errorf("fx: iterate rates %s/%s: %w", base, quote, err)
+	}
+
+	return rates, nil
 }

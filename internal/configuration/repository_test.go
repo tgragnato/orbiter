@@ -73,8 +73,7 @@ func TestPostgresRepositoryGetNotFound(t *testing.T) {
 	}
 }
 
-//nolint:funlen // test combines related Set/Count/List operations on a single DB connection
-func TestPostgresRepositorySetCountAndList(t *testing.T) {
+func TestPostgresRepositorySet(t *testing.T) {
 	t.Parallel()
 
 	sqlDB, mock, err := sqlmock.New()
@@ -85,8 +84,6 @@ func TestPostgresRepositorySetCountAndList(t *testing.T) {
 	defer sqlDB.Close()
 
 	repo := configuration.NewPostgresRepository(sqlDB)
-
-	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 	mock.ExpectExec(regexp.QuoteMeta(`
 		INSERT INTO app_settings (key, scope, description, value_json)
@@ -118,6 +115,24 @@ func TestPostgresRepositorySetCountAndList(t *testing.T) {
 		t.Fatalf("Set() error = %v", err)
 	}
 
+	err = mock.ExpectationsWereMet()
+	if err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func TestPostgresRepositoryCount(t *testing.T) {
+	t.Parallel()
+
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New() error = %v", err)
+	}
+
+	defer sqlDB.Close()
+
+	repo := configuration.NewPostgresRepository(sqlDB)
+
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM app_settings`)).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 
@@ -129,6 +144,25 @@ func TestPostgresRepositorySetCountAndList(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("Count() = %d, want 2", count)
 	}
+
+	err = mock.ExpectationsWereMet()
+	if err != nil {
+		t.Fatalf("sql expectations: %v", err)
+	}
+}
+
+func TestPostgresRepositoryList(t *testing.T) {
+	t.Parallel()
+
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New() error = %v", err)
+	}
+
+	defer sqlDB.Close()
+
+	repo := configuration.NewPostgresRepository(sqlDB)
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 	rows := sqlmock.NewRows([]string{"key", "scope", "description", "value_json", "created_at", "updated_at"}).
 		AddRow(configuration.KeyPortfolioBaseCurrency, "portfolio", "desc1", []byte(`{"currency":"EUR"}`), now, now).
@@ -183,6 +217,16 @@ func TestRunMigrations(t *testing.T) {
 		`INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`,
 	)).
 		WithArgs(1, "initial_schema").
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM schema_migrations WHERE version = $1`)).
+		WithArgs(2).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectBegin()
+	mock.ExpectExec("CREATE TABLE IF NOT EXISTS candle_history_coverage").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`)).
+		WithArgs(2, "candle_history_coverage").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 

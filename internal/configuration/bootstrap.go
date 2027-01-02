@@ -15,6 +15,8 @@ type migration struct {
 	sql     string
 }
 
+const candleHistoryCoverageMigrationVersion = 2
+
 // migrations is the ordered list of schema migrations. Each migration runs
 // exactly once and is recorded in schema_migrations. All migrations are
 // idempotent (IF NOT EXISTS / IF EXISTS) so partial failures are safe to retry.
@@ -165,6 +167,17 @@ var migrations = []migration{
 			);
 			CREATE INDEX IF NOT EXISTS idx_eod_candles_symbol_date
 				ON eod_candles (symbol, candle_date);
+		`,
+	},
+	{
+		version: candleHistoryCoverageMigrationVersion,
+		name:    "candle_history_coverage",
+		sql: `
+			CREATE TABLE IF NOT EXISTS candle_history_coverage (
+				symbol          TEXT PRIMARY KEY,
+				covered_from    DATE NOT NULL,
+				covered_through DATE NOT NULL
+			);
 		`,
 	},
 }

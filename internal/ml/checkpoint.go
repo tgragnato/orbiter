@@ -7,6 +7,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -29,10 +30,12 @@ type treeData struct {
 
 // forestData is the exported, gob-serialisable mirror of Forest.
 type forestData struct {
-	Trees      []*treeData
-	NFeatures  int
-	MaxDepth   int
-	MinSamples int
+	Trees           []*treeData
+	NFeatures       int
+	MaxDepth        int
+	MinSamples      int
+	FeatureVersion  string
+	PredictionScale float64
 }
 
 // Checkpoint persists a trained Forest to PostgreSQL and loads it back.
@@ -50,8 +53,6 @@ func NewCheckpoint(db *sql.DB) *Checkpoint {
 
 // Save serialises the forest and upserts it to ml_model_checkpoints.
 // If isActive is true all other rows are demoted first.
-//
-//nolint:funlen // multiple SQL operations with error handling are inherently verbose
 func (c *Checkpoint) Save(
 	ctx context.Context,
 	modelName string,
@@ -64,6 +65,66 @@ func (c *Checkpoint) Save(
 		return fmt.Errorf("marshal forest: %w", err)
 	}
 
+	return c.save(ctx, modelName, data, metrics, isActive)
+}
+
+// SaveHorizon persists the feature version and calibration with the forest.
+func (c *Checkpoint) SaveHorizon(
+	ctx context.Context, modelName string, forest *Forest, metrics Metrics, featureVersion string, scale float64,
+) error {
+	if forest == nil || len(forest.Trees) == 0 || featureVersion == "" ||
+		scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return fmt.Errorf("ml.SaveHorizon: invalid model metadata: %w", ErrInvalidConfig)
+	}
+
+	data, err := marshalHorizonForest(forest, featureVersion, scale)
+	if err != nil {
+		return fmt.Errorf("ml.SaveHorizon: %w", err)
+	}
+
+	return c.save(ctx, modelName, data, metrics, true)
+}
+
+// LoadActive loads the currently active model for the given name.
+// Returns the forest and the time it was created (for throttle initialisation).
+// Returns ErrNoActiveModel when no active checkpoint exists.
+func (c *Checkpoint) LoadActive(ctx context.Context, modelName string) (*Forest, time.Time, error) {
+	data, createdAt, err := c.loadActive(ctx, modelName)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	restoredForest, err := unmarshalForest(data)
+
+	return restoredForest, createdAt, err
+}
+
+// LoadHorizon rejects checkpoints with incompatible features or missing calibration.
+func (c *Checkpoint) LoadHorizon(
+	ctx context.Context,
+	modelName, featureVersion string,
+) (*Forest, float64, time.Time, error) {
+	data, createdAt, err := c.loadActive(ctx, modelName)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+
+	forest, version, scale, err := unmarshalHorizonForest(data)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+
+	invalidMetadata := featureVersion == "" || version != featureVersion ||
+		scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) ||
+		forest == nil || len(forest.Trees) == 0
+	if invalidMetadata {
+		return nil, 0, time.Time{}, fmt.Errorf("ml.LoadHorizon: incompatible model metadata: %w", ErrInvalidConfig)
+	}
+
+	return forest, scale, createdAt, nil
+}
+
+func (c *Checkpoint) save(ctx context.Context, modelName string, data []byte, metrics Metrics, isActive bool) error {
 	metricsJSON := fmt.Sprintf(`{"fold":%d,"mse":%f,"mae":%f,"sortino":%f}`,
 		metrics.Fold, metrics.MSE, metrics.MAE, metrics.Sortino)
 
@@ -117,10 +178,7 @@ func (c *Checkpoint) Save(
 	return nil
 }
 
-// LoadActive loads the currently active model for the given name.
-// Returns the forest and the time it was created (for throttle initialisation).
-// Returns ErrNoActiveModel when no active checkpoint exists.
-func (c *Checkpoint) LoadActive(ctx context.Context, modelName string) (*Forest, time.Time, error) {
+func (c *Checkpoint) loadActive(ctx context.Context, modelName string) ([]byte, time.Time, error) {
 	var data []byte
 
 	var createdAt time.Time
@@ -140,15 +198,23 @@ func (c *Checkpoint) LoadActive(ctx context.Context, modelName string) (*Forest,
 		return nil, time.Time{}, fmt.Errorf("query active checkpoint: %w", err)
 	}
 
-	restoredForest, err := unmarshalForest(data)
-
-	return restoredForest, createdAt, err
+	return data, createdAt, nil
 }
 
 // marshalForest encodes a Forest to a gob byte slice.
 func marshalForest(forest *Forest) ([]byte, error) {
-	fd := toForestData(forest)
+	return encodeForestData(toForestData(forest))
+}
 
+func marshalHorizonForest(forest *Forest, featureVersion string, scale float64) ([]byte, error) {
+	fd := toForestData(forest)
+	fd.FeatureVersion = featureVersion
+	fd.PredictionScale = scale
+
+	return encodeForestData(fd)
+}
+
+func encodeForestData(fd *forestData) ([]byte, error) {
 	var buf bytes.Buffer
 
 	err := gob.NewEncoder(&buf).Encode(fd)
@@ -161,14 +227,40 @@ func marshalForest(forest *Forest) ([]byte, error) {
 
 // unmarshalForest decodes a Forest from a gob byte slice.
 func unmarshalForest(data []byte) (*Forest, error) {
+	forest, _, _, err := unmarshalHorizonForest(data)
+
+	return forest, err
+}
+
+func unmarshalHorizonForest(data []byte) (*Forest, string, float64, error) {
 	var forestDecode forestData
 
 	err := gob.NewDecoder(bytes.NewReader(data)).Decode(&forestDecode)
 	if err != nil {
-		return nil, fmt.Errorf("decode forest: %w", err)
+		return nil, "", 0, fmt.Errorf("decode forest: %w", err)
 	}
 
-	return fromForestData(&forestDecode), nil
+	for _, tree := range forestDecode.Trees {
+		if tree == nil || !validNodeData(tree.Root) {
+			return nil, "", 0, fmt.Errorf("decode forest: invalid tree: %w", ErrInvalidConfig)
+		}
+	}
+
+	return fromForestData(&forestDecode), forestDecode.FeatureVersion, forestDecode.PredictionScale, nil
+}
+
+func validNodeData(node *nodeData) bool {
+	if node == nil || math.IsNaN(node.Prediction) || math.IsInf(node.Prediction, 0) {
+		return false
+	}
+
+	if node.IsLeaf {
+		return true
+	}
+
+	return node.FeatureIdx >= 0 && node.FeatureIdx < featureCount &&
+		!math.IsNaN(node.Threshold) && !math.IsInf(node.Threshold, 0) &&
+		validNodeData(node.Left) && validNodeData(node.Right)
 }
 
 func toForestData(forest *Forest) *forestData {
@@ -186,10 +278,12 @@ func toForestData(forest *Forest) *forestData {
 	}
 
 	return &forestData{
-		Trees:      trees,
-		NFeatures:  forest.nFeatures,
-		MaxDepth:   forest.maxDepth,
-		MinSamples: forest.minSamples,
+		Trees:           trees,
+		NFeatures:       forest.nFeatures,
+		MaxDepth:        forest.maxDepth,
+		MinSamples:      forest.minSamples,
+		FeatureVersion:  "",
+		PredictionScale: 0,
 	}
 }
 

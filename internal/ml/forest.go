@@ -1,6 +1,8 @@
 package ml
 
 import (
+	"errors"
+	"fmt"
 	"math"
 
 	"tgragnato.it/orbiter/pkg/statistics"
@@ -17,6 +19,11 @@ const (
 	lcgMultiplier = 6364136223846793005
 	// lcgIncrement is the increment constant for the linear congruential generator.
 	lcgIncrement = 1442695040888963407
+)
+
+var (
+	errNoForestFeatures     = errors.New("ml.FitWithFeatures: no features")
+	errInvalidForestFeature = errors.New("ml.FitWithFeatures: invalid feature index")
 )
 
 // Forest is a Random Forest regression ensemble. Each tree is trained on a
@@ -72,16 +79,27 @@ func (f *Forest) ConvictionScore(feat [featureCount]float64, scale float64) floa
 // feature subsets. src provides deterministic pseudo-randomness; each tree i
 // uses seed i so results are reproducible.
 func (f *Forest) Fit(samples []Sample, nTrees int) {
-	f.Trees = make([]*Tree, 0, nTrees)
+	f.fit(samples, nTrees, nil)
+}
 
-	for i := range nTrees {
-		rng := newLCG(uint64(i + 1))
-		boot := bootstrap(samples, rng)
-		mask := randomFeatureMask(featureCount, f.nFeatures, rng)
-		treeNode := newTree(f.maxDepth, f.minSamples)
-		treeNode.Fit(boot, mask)
-		f.Trees = append(f.Trees, treeNode)
+// FitWithFeatures trains using only the supplied feature indices.
+func (f *Forest) FitWithFeatures(samples []Sample, nTrees int, features []int) error {
+	if len(features) == 0 {
+		return errNoForestFeatures
 	}
+
+	seen := make(map[int]bool, len(features))
+	for _, feature := range features {
+		if feature < 0 || feature >= featureCount || seen[feature] {
+			return fmt.Errorf("%w: %d", errInvalidForestFeature, feature)
+		}
+
+		seen[feature] = true
+	}
+
+	f.fit(samples, nTrees, features)
+
+	return nil
 }
 
 // Predict returns the average prediction across all trees.
@@ -96,6 +114,29 @@ func (f *Forest) Predict(feat [featureCount]float64) float64 {
 	}
 
 	return sum / float64(len(f.Trees))
+}
+
+func (f *Forest) fit(samples []Sample, nTrees int, features []int) {
+	f.Trees = make([]*Tree, 0, nTrees)
+
+	for i := range nTrees {
+		rng := newLCG(uint64(i + 1))
+		boot := bootstrap(samples, rng)
+
+		var mask []int
+		if features == nil {
+			mask = randomFeatureMask(featureCount, f.nFeatures, rng)
+		} else {
+			mask = randomFeatureMask(len(features), min(f.nFeatures, len(features)), rng)
+			for j := range mask {
+				mask[j] = features[mask[j]]
+			}
+		}
+
+		treeNode := newTree(f.maxDepth, f.minSamples)
+		treeNode.Fit(boot, mask)
+		f.Trees = append(f.Trees, treeNode)
+	}
 }
 
 // Metrics holds cross-validation metrics for a single walk-forward fold.
